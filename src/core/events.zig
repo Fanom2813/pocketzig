@@ -205,7 +205,14 @@ pub const MailerRecordEvent = struct {
     record: *Record,
     meta: json.Object = .empty,
 };
-pub const RealtimeMessageEvent = struct { app: App, arena: Allocator, client: *Client, message: *Message };
+pub const RealtimeMessageEvent = struct {
+    app: App,
+    arena: Allocator,
+    client: *Client,
+    message: *Message,
+    /// The request of the connection, which Go's event embeds.
+    request: ?*@import("../tools/router/Event.zig") = null,
+};
 
 /// A record that is about to be answered. Tagged with the id and the name of its collection.
 pub const RecordEnrichEvent = struct {

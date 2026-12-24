@@ -55,6 +55,7 @@ form: ?[]const Pair = null,
 params: ?[]const Pair = null,
 values: codec.Object = .empty,
 pattern: ?Pattern = null,
+path_values: Pairs = .empty,
 chain: []const Router.Middleware = &.{},
 cursor: usize = 0,
 /// What the running handler was bound with.
@@ -243,7 +244,18 @@ pub fn remoteIP(e: *const Self) S {
 pub fn isTLS(e: *const Self) bool {
     return e.tls;
 }
+pub fn setPathValue(e: *Self, key: S, value: S) Error!void {
+    for (e.path_values.items) |*pair| {
+        if (eq(pair.key, key)) {
+            pair.value = try e.arena.dupe(u8, value);
+            return;
+        }
+    }
+    try e.path_values.append(e.arena, .{ .key = try e.arena.dupe(u8, key), .value = try e.arena.dupe(u8, value) });
+}
+
 pub fn pathValue(e: *const Self, key: S) Error!S {
+    for (e.path_values.items) |pair| if (eq(pair.key, key)) return pair.value;
     const p = e.pattern orelse return "";
     return Pattern.decode(e.arena, p.capture(e.path, key));
 }

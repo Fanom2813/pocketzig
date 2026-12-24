@@ -15,6 +15,8 @@ pub const Header = struct { name: Bytes, value: Bytes };
 
 pub const Request = struct {
     method: std.http.Method,
+    /// A verb outside std.http.Method, borrowed until send returns.
+    extension_method: ?Bytes = null,
     url: Bytes,
     headers: []const Header = &.{},
     body: ?*std.Io.Reader = null,

@@ -1,5 +1,4 @@
-// Partial port of: apis/realtime.go (missing: a connection that the client closes is noticed only when a
-// message can not be written or the idle time ends)
+// Ported from: apis/realtime.go
 //! The SSE connection, the subscriptions of its client, and what is broadcast to them after records change.
 //! Where Go broadcasts per chunk of clients, one thread does it here: a message never waits for a client. A
 //! rule is checked, a record enriched and a message written once for each topic and auth record, however many
@@ -149,12 +148,14 @@ fn serveConnection(request: *hooks.RealtimeConnect) Event.Error!void {
     var scratch: std.heap.ArenaAllocator = .init(a.app.shared.gpa);
     defer scratch.deinit();
 
+    var watch: Event.Watch = .{};
+    defer watch.stop();
     e.noContent(200);
     {
         const data = try scratch.allocator().print("{{\"clientId\":\"{s}\"}}", .{client.id()});
         const message = try Message.create(a.app.shared.gpa, "PB_CONNECT", data);
         defer message.release();
-        deliver(a, scratch.allocator(), client, message) catch |err| {
+        deliver(a, scratch.allocator(), client, message, &watch) catch |err| {
             log.debug("realtime connection closed (failed to deliver PB_CONNECT): {t}", .{err});
             return;
         };
@@ -170,7 +171,7 @@ fn serveConnection(request: *hooks.RealtimeConnect) Event.Error!void {
         const message = (client.receive(.{ .duration = .{ .raw = wait, .clock = .awake } }) catch break) orelse break;
         defer message.release();
         _ = scratch.reset(.retain_capacity);
-        deliver(a, scratch.allocator(), client, message) catch |err| {
+        deliver(a, scratch.allocator(), client, message, &watch) catch |err| {
             log.debug("realtime connection closed (failed to deliver message): {t}", .{err});
             return;
         };
@@ -178,18 +179,19 @@ fn serveConnection(request: *hooks.RealtimeConnect) Event.Error!void {
     log.debug("realtime connection closed: {s}", .{client.id()});
 }
 
-fn deliver(a: *ApiEvent, arena: Allocator, client: *Client, message: *Message) anyerror!void {
-    var event: events.RealtimeMessageEvent = .{ .app = a.app, .arena = arena, .client = client, .message = message };
-    try events.trigger(&a.app.hooks().on_realtime_message_send, arena, &event, &.{}, Target{ .event = a.event }, send);
+fn deliver(a: *ApiEvent, arena: Allocator, client: *Client, message: *Message, watch: *Event.Watch) anyerror!void {
+    var event: events.RealtimeMessageEvent = .{ .app = a.app, .arena = arena, .client = client, .message = message, .request = a.event };
+    try events.trigger(&a.app.hooks().on_realtime_message_send, arena, &event, &.{}, Target{ .event = a.event, .watch = watch }, send);
 }
 
 /// `events.trigger` wants the context by value.
-const Target = struct { event: *Event };
+const Target = struct { event: *Event, watch: *Event.Watch };
 
 fn send(target: Target, event: *events.RealtimeMessageEvent) anyerror!void {
     const e = target.event;
     // Sends the headers, the first time.
     try e.flush();
+    if (target.watch.task == null) target.watch.* = try e.watchGone(event.client, Client.discard);
     if (e.sink) |sink| {
         try event.message.writeSSE(sink, event.client.id());
         return e.flush();

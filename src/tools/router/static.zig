@@ -11,7 +11,7 @@ const chunk = 32 << 10;
 const Open = struct { file: Io.File, size: u64, mod_time: i64, name: S };
 
 /// Go's fs.ValidPath: no leading, trailing or double slash, no "." or ".." element.
-fn valid(path: S) bool {
+pub fn valid(path: S) bool {
     if (m.eql(u8, path, ".")) return true;
     if (m.findScalar(u8, path, 0) != null) return false;
     var it = m.splitScalar(u8, path, '/');
@@ -79,10 +79,41 @@ fn copy(e: *Event, source: Open, io: Io, pool: Io, buf: []u8, start: u64, length
 }
 
 pub fn serve(e: *Event, dir: Io.Dir, path: S) Event.Error!void {
+    return serveWith(e, dir, path, null);
+}
+
+fn confined(a: m.Allocator, io: Io, root: Io.Dir, path: S, comptime resolver: type) error{ FileNotFound, OutOfMemory }!Open {
+    var name = path;
+    var file = resolver.open(a, io, root, name) catch return error.FileNotFound;
+    var stat = file.stat(io) catch {
+        file.close(io);
+        return error.FileNotFound;
+    };
+    if (stat.kind == .directory) {
+        file.close(io);
+        name = try m.concat(a, u8, &.{ path, "/index.html" });
+        file = resolver.open(a, io, root, name) catch return error.FileNotFound;
+        stat = file.stat(io) catch {
+            file.close(io);
+            return error.FileNotFound;
+        };
+    }
+    errdefer file.close(io);
+    if (stat.kind != .file) return error.FileNotFound;
+    return .{ .file = file, .size = stat.size, .mod_time = @truncate(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_s)), .name = name };
+}
+
+pub fn serveWith(e: *Event, dir: Io.Dir, path: S, comptime resolver: ?type) Event.Error!void {
+    const OpenFile = struct {
+        fn run(a: m.Allocator, io_: Io, root: Io.Dir, name: S) error{ FileNotFound, OutOfMemory }!Open {
+            if (resolver) |r| return confined(a, io_, root, name, r);
+            return open(a, io_, root, name);
+        }
+    };
     const io = e.io orelse return error.Internal;
     const pool = worker.io(io);
     if (!valid(path)) return e.notFoundError("File not found", .none);
-    var task = pool.concurrent(open, .{ e.arena, io, dir, path }) catch return error.Internal;
+    var task = pool.concurrent(OpenFile.run, .{ e.arena, io, dir, path }) catch return error.Internal;
     const source = task.await(pool) catch |err| switch (err) {
         error.FileNotFound => return e.notFoundError("File not found", .none),
         error.OutOfMemory => return error.OutOfMemory,

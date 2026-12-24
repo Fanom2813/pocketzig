@@ -1,6 +1,6 @@
 // Partial port of: plugins/jsvm/binds.go (routerBinds, BindApis, the request events of hooksBinds and Middleware,
-// Cookie and RequestInfo of BindCore; missing: files in bindBody into a Record, $apis.static with an fs.FS other than
-// $os.dirFS, e.request.context and setPathValue)
+// Cookie and RequestInfo of BindCore; missing: mutable MIME headers, $apis.static with an fs.FS other than
+// $os.dirFS, socket disconnect notification in e.request.context)
 //! The HTTP side of the hooks: `routerAdd`, `routerUse`, `$apis` and the request event of scripts. A handler of a route
 //! is a pool function, compiled once in each engine. Events are objects with C functions: nothing of a request becomes
 //! a JavaScript value before a script reads it.
@@ -22,6 +22,9 @@ const request_hooks = @import("../../apis/request_hooks.zig");
 const ApiEvent = @import("../../apis/ApiEvent.zig");
 const Record = @import("../../core/Record.zig");
 const Collection = @import("../../core/Collection.zig");
+const events = @import("../../core/events.zig");
+const event_binds = @import("event_binds.zig");
+const RequestInfo = @import("../../core/request_info.zig");
 const App = @import("../../core/App.zig");
 const Value = Engine.Value;
 const Call = Engine.Call;
@@ -35,7 +38,7 @@ const log = std.log.scoped(.jsvm);
 /// A script handler: the data of its route or middleware.
 const Script = struct { plugin: *jsvm.Plugin, handler: u32 };
 
-const Static = struct { dir: Bytes, fallback: bool };
+const Static = struct { dir: Bytes, fallback: bool, root: ?std.Io.Dir = null };
 
 const Names = struct { names: []const Bytes };
 
@@ -50,6 +53,7 @@ const Route = struct {
 
 /// What the files registered, in the plugin's arena.
 pub const Routes = struct {
+    roots: std.ArrayList(std.Io.Dir) = .empty,
     routes: std.ArrayList(Route) = .empty,
     uses: std.ArrayList(Router.Middleware) = .empty,
 };
@@ -74,39 +78,83 @@ pub const State = struct {
     /// Once for each engine, after the error classes.
     pub fn init(state: *State, engine: *Engine) !void {
         state.classes = .{
+            .part = try engine.defineClass(Part, "FileHeader"),
             .event = try engine.defineClass(Held, "RequestEvent"),
             .request = try engine.defineClass(Held, "Request"),
             .url = try engine.defineClass(Held, "URL"),
             .response = try engine.defineClass(Held, "Response"),
             .response_header = try engine.defineClass(Held, "Header"),
             .values = try engine.defineClass(Values, "Values"),
+            .extra = undefined,
         };
         try bindClasses(engine, state.classes);
+        state.classes.extra = try event_binds.bind(engine, state.classes.event);
         const prelude = try engine.compileFunction(prelude_script, "http.js");
         defer engine.free(prelude);
+        const request_proto = engine.classPrototype(state.classes.request);
+        defer engine.free(request_proto);
         const prototype = engine.classPrototype(state.classes.event);
         defer engine.free(prototype);
         const add = try engine.function("routerAdd", register);
         defer engine.free(add);
-        engine.free(try engine.call(prelude, .undef, &.{ prototype, add }));
+        const keep = try engine.function("static", keepRoot);
+        defer engine.free(keep);
+        engine.free(try engine.call(prelude, .undef, &.{ prototype, add, request_proto, keep }));
     }
 };
 
+const Part = @import("../../tools/router/multipart.zig").File;
+const File = @import("../../tools/filesystem/file.zig");
+
+pub fn requestEvent(call: *Call, response: Value, request: Value) !*Event {
+    const all = classes(call.engine);
+    const res = try call.engine.unwrap(all.response, response) orelse return error.InvalidResponse;
+    const req = try call.engine.unwrap(all.request, request) orelse return error.InvalidRequest;
+    if (res.e != req.e) return error.InvalidRequest;
+    return req.e;
+}
+
+fn uploaded(call: *Call, part: Part) !*File {
+    const base = bindings.State.of(call.engine);
+    const source: File.Source = if (part.disk == null) .{ .bytes = part.memory } else .{ .multipart = part };
+    return File.init(base.arena, base.io, source, part.original_name, std.math.cast(i64, part.size) orelse return error.TooLarge);
+}
+
+pub fn headerFile(call: *Call, value: Value) !?*File {
+    const part = try call.engine.unwrap(classes(call.engine).part, value) orelse return null;
+    return try uploaded(call, part.*);
+}
+
 const Classes = struct {
+    part: Engine.Class(Part),
     event: Engine.Class(Held),
     request: Engine.Class(Held),
     url: Engine.Class(Held),
     response: Engine.Class(Held),
     response_header: Engine.Class(Held),
     values: Engine.Class(Values),
+    extra: event_binds.Classes,
 };
 
 fn classes(engine: *Engine) *const Classes {
     return &bindings.State.of(engine).http.classes;
 }
 
+/// A route outlives the loader. Keep the same directory even if its name is replaced.
+fn keepRoot(call: *Call, value: Value) !Bytes {
+    const base = bindings.State.of(call.engine);
+    const plugin = base.http.loading orelse return error.RoutesAreAddedAtTheStart;
+    const root = try call.engine.unwrap(base.net.classes.root, value) orelse return error.InvalidRoot;
+    const dir = root.dir orelse return error.Closed;
+    const index = try call.arena.print("{d}", .{plugin.routes.roots.items.len});
+    const copy = try dir.openDir(base.io, ".", .{});
+    errdefer copy.close(base.io);
+    try plugin.routes.roots.append(plugin.arena.allocator(), copy);
+    return index;
+}
+
 const prelude_script =
-    \\(function (proto, register) {
+    \\(function (proto, register, requestProto, keepRoot) {
     \\    "use strict"
     \\    class Middleware {
     \\        constructor(func, priority = 0, id = "") {
@@ -134,14 +182,32 @@ const prelude_script =
     \\            skipSuccessActivityLog: () => native("skipSuccessActivityLog"),
     \\            gzip: () => native("gzip"),
     \\            bodyLimit: (bytes) => native("bodyLimit", bytes ?? 0),
-    \\            static: (dir, indexFallback) => native("static", typeof dir === "string" ? dir : String(dir?.__dir ?? ""), !!indexFallback),
+    \\            static: (dir, indexFallback) => typeof dir?.fs === "function" ? native("rootStatic", keepRoot(dir), !!indexFallback) : native("static", typeof dir === "string" ? dir : String(dir?.__dir ?? ""), !!indexFallback),
     \\            recordAuthResponse: (e, record, authMethod, meta) => e.__authResponse(record, authMethod ?? "", meta ?? null),
     \\            enrichRecord: (e, record, ...expands) => e.__enrich([record], expands),
     \\            enrichRecords: (e, records, ...expands) => e.__enrich(records, expands),
     \\        },
     \\    })
-    \\    globalThis.RequestInfo ??= class RequestInfo { constructor(data) { Object.assign(this, data) } }
-    \\    globalThis.Cookie ??= class Cookie { constructor(data) { Object.assign(this, data) } }
+    \\    Object.defineProperty(requestProto, "multipartForm", { get() {
+    \\        const parts = this.__parts()
+    \\        if (!parts) return null
+    \\        const file = Object.create(null), value = Object.create(null)
+    \\        for (const [key, part] of parts) {
+    \\            const map = typeof part === "string" ? value : file
+    \\            ;(map[key] ??= []).push(part)
+    \\        }
+    \\        return { file, value }
+    \\    } })
+    \\    requestProto.context = function () {
+    \\        const request = this
+    \\        const ctx = new Context()
+    \\        ctx.err = () => request.__canceled() ? new Error("context canceled") : null
+    \\        return ctx
+    \\    }
+    \\    // For an event without a request: `e.requestInfo` of onRecordEnrich.
+    \\    Object.defineProperty(globalThis, "__pbRequestInfo", { value: (info) => Object.defineProperty(info, "hasSuperuserAuth", superuserCheck) })
+    \\    globalThis.RequestInfo ??= class RequestInfo { constructor(data) { this.context = "default"; Object.assign(this, data) } hasSuperuserAuth() { return this.auth?.collection().name === "_superusers" } }
+    \\    globalThis.Cookie ??= class Cookie { constructor(data) { Object.assign(this, data) } string() { return cookieText(this) } }
     \\    const cookieText = (c) => {
     \\        if (!c || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(c.name)) return ""
     \\        let value = String(c.value ?? "").replace(/[^\x20-\x7e]|[";\\]/g, "")
@@ -164,7 +230,7 @@ const prelude_script =
     \\    const superuserCheck = { get() { return () => this.auth?.collection().name === "_superusers" } }
     \\    Object.assign(proto, {
     \\        setCookie(cookie) { const text = cookieText(cookie); if (text) this.response.header().add("Set-Cookie", text) },
-    \\        bindBody(target) { unmarshal(this.__body(), target) },
+    \\        bindBody(target) { const body = this.__body(target); if (body !== undefined) unmarshal(body, target) },
     \\        requestInfo() {
     \\            const info = this.__requestInfo()
     \\            Object.defineProperty(info, "hasSuperuserAuth", superuserCheck)
@@ -194,6 +260,7 @@ fn middlewareOf(plugin: *jsvm.Plugin, item: json.Value) !Router.Middleware {
     const arena = plugin.arena.allocator();
     const object = item.object;
     if (object.get("fn")) |source| {
+        if (source != .string) return error.UnsupportedMiddleware;
         const wrapped = try std.mem.concat(arena, u8, &.{ "function(e) { $app = e.app; return (", source.string, ").call(undefined, e) }" });
         const script = try arena.create(Script);
         script.* = .{ .plugin = plugin, .handler = try plugin.pool.add(wrapped, "pb.js") };
@@ -201,7 +268,10 @@ fn middlewareOf(plugin: *jsvm.Plugin, item: json.Value) !Router.Middleware {
         return .{ .id = try arena.dupe(u8, text(object, "id")), .priority = std.math.lossyCast(i32, priority), .call = runScript, .data = script };
     }
     const kind = text(object, "__apis");
-    const args = if (object.get("args")) |v| v.array else &.{};
+    const args = if (object.get("args")) |v| switch (v) {
+        .array => |args| args,
+        else => return error.UnsupportedMiddleware,
+    } else &.{};
     const eq = std.mem.eql;
     if (eq(u8, kind, "requireGuestOnly")) return middlewares.requireGuestOnly;
     if (eq(u8, kind, "skipSuccessActivityLog")) return middlewares.skipSuccessActivityLog;
@@ -226,9 +296,16 @@ fn middlewareOf(plugin: *jsvm.Plugin, item: json.Value) !Router.Middleware {
         data.* = if (args.len > 0) std.math.lossyCast(usize, args[0].number() orelse 0) else 0;
         return .{ .id = body_limit.middleware.id, .priority = body_limit.middleware.priority, .call = limitBody, .data = data };
     }
-    if (eq(u8, kind, "static") and args.len == 2 and args[0] == .string and args[1] == .bool) {
+    if ((eq(u8, kind, "static") or eq(u8, kind, "rootStatic")) and args.len == 2 and args[0] == .string and args[1] == .bool) {
         const data = try arena.create(Static);
-        data.* = .{ .dir = try arena.dupe(u8, args[0].string), .fallback = args[1].bool };
+        if (eq(u8, kind, "rootStatic")) {
+            const index = try std.fmt.parseInt(usize, args[0].string, 10);
+            const roots = plugin.routes.roots.items;
+            if (index >= roots.len) return error.InvalidRoot;
+            data.* = .{ .dir = "", .fallback = args[1].bool, .root = roots[index] };
+        } else {
+            data.* = .{ .dir = try arena.dupe(u8, args[0].string), .fallback = args[1].bool };
+        }
         return .{ .call = serveStatic, .data = data };
     }
     return error.UnsupportedMiddleware;
@@ -238,7 +315,12 @@ fn middlewareOf(plugin: *jsvm.Plugin, item: json.Value) !Router.Middleware {
 fn register(call: *Call, spec: Bytes) !void {
     const plugin = bindings.State.of(call.engine).http.loading orelse return error.RoutesAreAddedAtTheStart;
     const arena = plugin.arena.allocator();
-    const items = (try json.parse(call.arena, spec, .{})).array;
+    const items = switch (try json.parse(call.arena, spec, .{})) {
+        .array => |items| items,
+        else => return error.UnsupportedMiddleware,
+    };
+    if (items.len < 3) return error.UnsupportedMiddleware;
+    if (items[2] != .null and (items[0] != .string or items[1] != .string)) return error.UnsupportedMiddleware;
     const chain = try arena.alloc(Router.Middleware, items.len - 3);
     for (chain, items[3..]) |*to, item| to.* = try middlewareOf(plugin, item);
     if (items[2] == .null) return plugin.routes.uses.appendSlice(arena, chain);
@@ -297,6 +379,7 @@ fn directory(e: *Event, path: Bytes) Event.Error!std.Io.Dir {
 
 fn serveStatic(e: *Event) Event.Error!void {
     const static = try dataOf(Static, e);
+    if (static.root) |root| return @import("../../apis/base.zig").staticWith(e, root, try e.pathValue("path"), static.fallback, @import("rooted.zig"));
     const dir = try directory(e, static.dir);
     defer dir.close(e.io.?); // `directory` had one
     try @import("../../apis/base.zig").static(e, dir, try e.pathValue("path"), static.fallback);
@@ -309,6 +392,7 @@ pub const Held = struct {
     e: *Event,
     /// Null for a route or middleware.
     hook: ?HookEvent = null,
+    lent: event_binds.Lent = .{},
 
     fn next(held: *Held) anyerror!void {
         const hook = held.hook orelse return held.e.next();
@@ -323,6 +407,8 @@ const HookEvent = struct {
     event: *anyopaque,
     chain: *anyopaque,
     next: *const fn (chain: *anyopaque) anyerror!void,
+    /// What the script's values live in, if not the request's arena.
+    arena: ?Allocator = null,
 };
 
 fn runScript(e: *Event) Event.Error!void {
@@ -359,9 +445,10 @@ fn invoke(plugin: *jsvm.Plugin, handler: u32, held: *Held) anyerror!void {
     const app = if (e.api) |a| a.app else plugin.app;
     base.app = app;
     base.global_app = app;
-    base.arena = e.arena;
+    base.arena = if (held.hook) |hook| hook.arena orelse e.arena else e.arena;
     base.failure = .{};
     defer base.global_app = plugin.app;
+    defer held.lent.deinit(engine);
     const object = try engine.wrap(base.http.classes.event, held);
     defer engine.free(object);
     run(engine, e, try lease.function(handler), object) catch |err| {
@@ -397,31 +484,40 @@ fn EventOf(comptime HookType: type) type {
 const request_types: []const type = blk: {
     var types: []const type = &.{};
     for (hook_fields.field_types) |HookType| types = types ++ &[_]type{EventOf(HookType)};
-    break :blk types;
+    // A hook of the app that Go gives the methods of a request.
+    break :blk types ++ &[_]type{events.RealtimeMessageEvent};
 };
 
-/// "onRecordAuthWithOTPRequest" is "on_record_auth_with_otp_request".
-fn snakeCase(comptime name: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(10_000);
-        var result: []const u8 = "";
-        for (name, 0..) |char, i| {
-            if (std.ascii.isUpper(char)) {
-                const after_lower = i > 0 and !std.ascii.isUpper(name[i - 1]);
-                const before_lower = i + 1 < name.len and std.ascii.isLower(name[i + 1]);
-                if (after_lower or before_lower) result = result ++ "_";
-                result = result ++ &[_]u8{std.ascii.toLower(char)};
-            } else result = result ++ &[_]u8{char};
+/// The event of the hook that runs, if it is a `T`.
+pub fn eventOf(held: *Held, comptime T: type) ?*T {
+    const hook = held.hook orelse return null;
+    inline for (request_types, 0..) |Candidate, i| {
+        if (comptime Candidate == T) {
+            if (hook.kind == i) return @ptrCast(@alignCast(hook.event)); // the type of its kind
         }
-        return result;
     }
+    return null;
+}
+
+/// Go's `Tags()` of the event, or null if it has none.
+pub fn tagsOf(held: *Held, arena: Allocator) !?[]const Bytes {
+    const hook = held.hook orelse return null;
+    inline for (request_types, 0..) |T, i| {
+        if (hook.kind == i) {
+            const event: *T = @ptrCast(@alignCast(hook.event)); // the type of its kind
+            if (comptime @hasField(T, "collection")) return try events.collectionTags(arena, event.collection);
+            if (comptime T == request_hooks.Single) return try events.collectionTags(arena, event.record.collection);
+            if (comptime T == request_hooks.FileToken) return try arena.dupe(Bytes, &events.recordTags(event.record));
+        }
+    }
+    return null;
 }
 
 /// Binds the handlers that the files registered with `onRecordsListRequest` and the other request hooks of the server.
 pub fn bindRequestHooks(plugin: *jsvm.Plugin, hooks: *request_hooks.Hooks) !void {
     for (plugin.registrations.items) |registration| {
         inline for (jsvm.hook_names, 0..) |name, i| {
-            const field = comptime snakeCase(name);
+            const field = comptime jsvm.snakeCase(name);
             if (comptime @hasField(request_hooks.Hooks, field)) {
                 if (registration.hook == i) {
                     const Runner = HookRunner(field);
@@ -438,7 +534,10 @@ fn HookRunner(comptime field: []const u8) type {
     const HookType = @FieldType(request_hooks.Hooks, field);
     const Chain = HookType.Chain;
     const T = EventOf(HookType);
-    const kind = std.meta.fieldIndex(request_hooks.Hooks, field).?;
+    const kind = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk std.meta.fieldIndex(request_hooks.Hooks, field).?;
+    };
     return struct {
         fn next(chain: *anyopaque) anyerror!void {
             const typed: *Chain = @ptrCast(@alignCast(chain)); // set by `call`
@@ -457,7 +556,7 @@ fn HookRunner(comptime field: []const u8) type {
 const properties = [_]struct { [:0]const u8, []const u8 }{
     .{ "record", "record" },                .{ "collection", "collection" },        .{ "identity", "identity" },
     .{ "identityField", "identity_field" }, .{ "password", "password" },            .{ "providerName", "provider_name" },
-    .{ "isNewRecord", "is_new_record" },    .{ "createData", "create_data" },       .{ "newEmail", "new_email" },
+    .{ "isNewRecord", "is_new_record" },    .{ "newEmail", "new_email" },
     .{ "token", "token" },                  .{ "meta", "meta" },                    .{ "authMethod", "auth_method" },
     .{ "items", "items" },                  .{ "deleteMissing", "delete_missing" }, .{ "servedPath", "served_path" },
     .{ "servedName", "served_name" },       .{ "result", "result" },                .{ "records", "result" },
@@ -496,10 +595,40 @@ fn resultValue(engine: *Engine, a: Allocator, items_only: bool, result: anytype)
     return object;
 }
 
+/// `onRealtimeMessageSend`, a hook of the app, run as the request hooks are. The id of the bound handler.
+pub fn bindRealtimeMessage(plugin: *jsvm.Plugin, handler: u32, tags: []const Bytes) ![]const u8 {
+    const script = try plugin.arena.allocator().create(Script);
+    script.* = .{ .plugin = plugin, .handler = handler };
+    return plugin.app.hooks().on_realtime_message_send.bind(.{ .ctx = script, .tags = tags, .call = MessageRunner.call });
+}
+
+const MessageRunner = struct {
+    const Chain = events.RealtimeMessageHook.Chain;
+
+    fn next(chain: *anyopaque) anyerror!void {
+        const typed: *Chain = @ptrCast(@alignCast(chain)); // set by `call`
+        try typed.next();
+    }
+
+    fn call(ptr: ?*anyopaque, event: *events.RealtimeMessageEvent, chain: *Chain) anyerror!void {
+        const script: *const Script = @ptrCast(@alignCast(ptr orelse return error.Internal)); // set by `bindRealtimeMessage`
+        // Every message of the server is sent over a connection, which has its request.
+        const e = event.request orelse return chain.next();
+        const kind = request_types.len - 1;
+        var held: Held = .{ .e = e, .hook = .{ .kind = kind, .event = event, .chain = chain, .next = next, .arena = event.arena } };
+        try invoke(script.plugin, script.handler, &held);
+    }
+};
+
 fn Property(comptime name: []const u8, comptime field: []const u8) type {
     return struct {
         fn get(held: *Held, call: *Call) !Value {
             const hook = held.hook orelse return .undef;
+            // A record request has the collection of its record.
+            if (comptime std.mem.eql(u8, field, "collection")) {
+                if (eventOf(held, request_hooks.Single)) |event|
+                    return bindings.wrapCollection(call.engine, held.e.arena, event.record.collection);
+            }
             inline for (request_types, 0..) |T, i| {
                 if (comptime @hasField(T, field)) {
                     if (hook.kind == i) {
@@ -538,7 +667,8 @@ fn Property(comptime name: []const u8, comptime field: []const u8) type {
 
 // The request event.
 
-fn bytesOf(engine: *Engine, a: Allocator, value: Value) !Bytes {
+/// What Go takes as []byte: a text, an array of numbers or a buffer.
+pub fn bytesOf(engine: *Engine, a: Allocator, value: Value) !Bytes {
     if (value.isNil()) return "";
     if (value.isString()) return engine.string(a, value);
     if (engine.arrayBuffer(value)) |bytes| return a.dupe(u8, bytes);
@@ -554,17 +684,19 @@ fn bytesOf(engine: *Engine, a: Allocator, value: Value) !Bytes {
     if (value.isObject()) {
         const buffer = try engine.get(value, "buffer");
         defer engine.free(buffer);
-        if (engine.arrayBuffer(buffer)) |bytes| {
+        if (engine.arrayBuffer(buffer) != null) {
             const offset = try engine.get(value, "byteOffset");
             defer engine.free(offset);
             const length = try engine.get(value, "byteLength");
             defer engine.free(length);
-            const start = std.math.lossyCast(usize, try engine.toInt(offset));
-            const size = std.math.lossyCast(usize, try engine.toInt(length));
+            const start = std.math.cast(usize, try engine.toInt(offset)) orelse return error.InvalidArgument;
+            const size = std.math.cast(usize, try engine.toInt(length)) orelse return error.InvalidArgument;
+            // Getters and coercion can resize or detach the backing buffer.
+            const bytes = engine.arrayBuffer(buffer) orelse return error.InvalidArgument;
             if (start <= bytes.len and size <= bytes.len - start) return a.dupe(u8, bytes[start..][0..size]);
         }
     }
-    return engine.string(a, value);
+    return error.NotBytes;
 }
 
 /// What a script answers with, as Go would marshal it. Records are read in Zig, without a round through the engine.
@@ -599,6 +731,9 @@ fn apiOf(held: *Held) !*ApiEvent {
 
 const E = struct {
     fn next(held: *Held, call: *Call) !void {
+        try event_binds.apply(held, call);
+        // The handlers after this one may change the values: they are read again when asked for.
+        defer held.lent.deinit(call.engine);
         held.next() catch |err| {
             const failure: ?*const ApiError = if (held.e.failure) |*found| found else null;
             return bindings.raise(call.engine, err, if (failure) |f| f.message else null, failure);
@@ -688,6 +823,8 @@ const E = struct {
     }
     fn stream(held: *Held, call: *Call, code: i64, mime: Bytes, content: Value) !void {
         const a = held.e.arena;
+        if (try @import("net_binds.zig").readerOf(call, content)) |reader|
+            return held.e.stream(try statusCode(code), try a.dupe(u8, mime), reader);
         var source: std.Io.Reader = .fixed(try bytesOf(call.engine, a, content));
         try held.e.stream(try statusCode(code), try a.dupe(u8, mime), &source);
     }
@@ -699,6 +836,10 @@ const E = struct {
     }
     fn fileFS(held: *Held, call: *Call, root: Value, path: Bytes) !void {
         const e = held.e;
+        if (try call.engine.unwrap(bindings.State.of(call.engine).net.classes.root, root)) |handle| {
+            const dir = handle.dir orelse return error.Closed;
+            return @import("../../tools/router/static.zig").serveWith(e, dir, try e.arena.dupe(u8, path), @import("rooted.zig"));
+        }
         var source = call.engine.dup(root);
         defer call.engine.free(source);
         if (root.isObject()) {
@@ -710,43 +851,37 @@ const E = struct {
         defer dir.close(e.io.?); // `directory` had one
         try e.fileFS(dir, try e.arena.dupe(u8, path));
     }
-    fn body(held: *Held, call: *Call) !Value {
-        return call.engine.fromJson(try held.e.bindBody());
+    fn body(held: *Held, call: *Call, target: Value) !Value {
+        const e = held.e;
+        const data = try @import("../../tools/router/binding.zig").object(e);
+        if (data.keys().len == 0 and e.uploads.items.len == 0) return .undef;
+        const record = try call.engine.unwrap(bindings.State.of(call.engine).classes.record, target) orelse
+            return call.engine.fromJson(.{ .object = data });
+        const fields = try record.replaceModifiers(data);
+        for (fields.keys(), fields.values()) |name, value| _ = try record.setIfFieldExists(name, .fromJson(value));
+        if (e.uploads.items.len == 0) return .undef;
+        for (record.collection.fields.items()) |*field| {
+            if (field.* != .file) continue;
+            const name = field.name();
+            _ = try @import("../../apis/record_crud.zig").bindUploads(e, record, name, data.get(name) != null);
+        }
+        return .undef;
     }
     fn findUploadedFiles(held: *Held, call: *Call, key: Bytes) !Value {
         const files = try held.e.findUploadedFiles(key);
-        const a = held.e.arena;
-        const list = try a.alloc(json.Value, files.len);
-        for (list, files) |*to, file| {
-            var object: json.Object = .empty;
-            try object.put(a, "name", .{ .string = file.name });
-            try object.put(a, "originalName", .{ .string = file.original_name });
-            try object.put(a, "size", .{ .integer = std.math.lossyCast(i64, file.size) });
-            to.* = .{ .object = object };
+        const result = try call.engine.newArray();
+        errdefer call.engine.free(result);
+        for (files, 0..) |part, i| {
+            const file = try uploaded(call, part);
+            file.name = part.name;
+            const index = std.math.cast(u32, i) orelse return error.TooLarge;
+            try call.engine.setIndex(result, index, try call.engine.wrap(bindings.State.of(call.engine).net.classes.file, file));
         }
-        return call.engine.fromJson(.{ .array = list });
+        return result;
     }
     fn requestInfo(held: *Held, call: *Call) !Value {
         const a = try apiOf(held);
-        const info = try a.requestInfo();
-        const arena = held.e.arena;
-        var query: json.Object = .empty;
-        for (info.query) |pair| {
-            const slot = try query.getOrPut(arena, pair.name);
-            if (!slot.found_existing) slot.value_ptr.* = .{ .string = pair.value };
-        }
-        var headers: json.Object = .empty;
-        for (info.headers) |pair| {
-            const slot = try headers.getOrPut(arena, try inflector.snakecase(arena, pair.name));
-            if (!slot.found_existing) slot.value_ptr.* = .{ .string = pair.value };
-        }
-        var object: json.Object = .empty;
-        try object.put(arena, "context", .{ .string = info.context });
-        try object.put(arena, "method", .{ .string = info.method });
-        try object.put(arena, "query", .{ .object = query });
-        try object.put(arena, "headers", .{ .object = headers });
-        try object.put(arena, "body", .{ .object = info.body });
-        const result = try call.engine.fromJson(.{ .object = object });
+        const result = try requestInfoValue(call.engine, held.e.arena, try a.requestInfo());
         errdefer call.engine.free(result);
         try call.engine.set(result, "auth", try auth(held, call));
         return result;
@@ -767,9 +902,12 @@ const E = struct {
             defer call.engine.free(item);
             to.* = try call.engine.unwrap(class, item) orelse return error.NotARecord;
         }
-        const names = try call.engine.toJson(arena, expands);
-        const defaults = try arena.alloc(Bytes, if (names == .array) names.array.len else 0);
-        for (defaults, 0..) |*to, i| to.* = if (names.array[i] == .string) names.array[i].string else return error.InvalidExpand;
+        const names: []const json.Value = switch (try call.engine.toJson(arena, expands)) {
+            .array => |values| values,
+            else => &.{},
+        };
+        const defaults = try arena.alloc(Bytes, names.len);
+        for (defaults, names) |*to, name| to.* = if (name == .string) name.string else return error.InvalidExpand;
         try @import("../../apis/record_enrich.zig").enrichRecords(.{
             .app = a.app,
             .arena = arena,
@@ -778,6 +916,27 @@ const E = struct {
         }, records, defaults);
     }
 };
+
+/// core.RequestInfo as a plain object, without `auth`.
+pub fn requestInfoValue(engine: *Engine, arena: Allocator, info: *const RequestInfo) !Value {
+    var query: json.Object = .empty;
+    for (info.query) |pair| {
+        const slot = try query.getOrPut(arena, pair.name);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .string = pair.value };
+    }
+    var headers: json.Object = .empty;
+    for (info.headers) |pair| {
+        const slot = try headers.getOrPut(arena, try inflector.snakecase(arena, pair.name));
+        if (!slot.found_existing) slot.value_ptr.* = .{ .string = pair.value };
+    }
+    var object: json.Object = .empty;
+    try object.put(arena, "context", .{ .string = info.context });
+    try object.put(arena, "method", .{ .string = info.method });
+    try object.put(arena, "query", .{ .object = query });
+    try object.put(arena, "headers", .{ .object = headers });
+    try object.put(arena, "body", .{ .object = info.body });
+    return engine.fromJson(.{ .object = object });
+}
 
 // e.request, e.response and their parts.
 
@@ -839,8 +998,68 @@ const R = struct {
     fn contentLength(held: *Held, _: *Call) i64 {
         return if (held.e.length) |n| std.math.lossyCast(i64, n) else -1;
     }
+    fn canceled(held: *Held, _: *Call) bool {
+        const io = held.e.io orelse return false;
+        io.checkCancel() catch {
+            io.recancel();
+            return true;
+        };
+        return false;
+    }
+    fn setPathValue(held: *Held, _: *Call, name: Bytes, value: Bytes) !void {
+        try held.e.setPathValue(name, value);
+    }
     fn pathValue(held: *Held, _: *Call, name: Bytes) !Bytes {
         return held.e.pathValue(name);
+    }
+    fn partHeaders(e: *Event, engine: *Engine, part: Part) !Value {
+        var pairs: Event.Pairs = .empty;
+        if (part.header_start > e.envelope.items.len) return error.BadRequest;
+        for (e.envelope.items[part.header_start..]) |piece| {
+            const line = switch (piece) {
+                .bytes => |raw| std.mem.trimEnd(u8, raw, "\r\n"),
+                .upload => break,
+            };
+            const colon = std.mem.findScalar(u8, line, ':') orelse break;
+            try pairs.append(e.arena, .{ .key = line[0..colon], .value = std.mem.trim(u8, line[colon + 1 ..], " \t") });
+        }
+        return wrapValues(engine, e.arena, pairs.items, true);
+    }
+    fn parseMultipartForm(held: *Held, _: *Call) !void {
+        const e = held.e;
+        if (!std.mem.startsWith(u8, e.requestHeader("Content-Type"), "multipart/form-data")) return error.NotMultipart;
+        _ = try @import("../../tools/router/binding.zig").form(e);
+    }
+    fn parts(held: *Held, call: *Call) !Value {
+        const e = held.e;
+        if (!std.mem.startsWith(u8, e.requestHeader("Content-Type"), "multipart/form-data")) return .nil;
+        const all = try @import("../../tools/router/binding.zig").form(e);
+        const fields = all[@min(all.len, (try e.query()).len)..];
+        const engine = call.engine;
+        const list = try engine.newArray();
+        errdefer engine.free(list);
+        for (fields, 0..) |field, i| {
+            const index = std.math.cast(u32, i) orelse return error.TooLarge;
+            const pair = try engine.newArray();
+            defer engine.free(pair);
+            try engine.setIndex(pair, 0, try engine.newString(field.key));
+            try engine.setIndex(pair, 1, try engine.newString(field.value));
+            try engine.setIndex(list, index, engine.dup(pair));
+        }
+        for (e.uploads.items, fields.len..) |*part, i| {
+            const index = std.math.cast(u32, i) orelse return error.TooLarge;
+            const pair = try engine.newArray();
+            defer engine.free(pair);
+            const file_header = try engine.wrap(classes(engine).part, part);
+            defer engine.free(file_header);
+            try engine.set(file_header, "header", try partHeaders(e, engine, part.*));
+            try engine.set(file_header, "filename", try engine.newString(part.original_name));
+            try engine.set(file_header, "size", .integer(std.math.cast(i64, part.size) orelse return error.TooLarge));
+            try engine.setIndex(pair, 0, try engine.newString(part.key));
+            try engine.setIndex(pair, 1, engine.dup(file_header));
+            try engine.setIndex(list, index, engine.dup(pair));
+        }
+        return list;
     }
     fn formValue(held: *Held, _: *Call, name: Bytes) !Bytes {
         const e = held.e;
@@ -963,7 +1182,7 @@ fn bindClasses(engine: *Engine, all: Classes) !void {
 
     inline for (.{ .{ "method", R.method }, .{ "url", R.url }, .{ "header", R.header }, .{ "body", R.body }, .{ "remoteAddr", R.remoteAddr }, .{ "host", R.host }, .{ "contentLength", R.contentLength } }) |item|
         try engine.property(all.request, item[0], item[1], null);
-    inline for (.{ .{ "pathValue", R.pathValue }, .{ "formValue", R.formValue }, .{ "cookie", R.cookie }, .{ "cookies", R.cookies }, .{ "userAgent", R.userAgent }, .{ "referer", R.referer } }) |item|
+    inline for (.{ .{ "__canceled", R.canceled }, .{ "__parts", R.parts }, .{ "parseMultipartForm", R.parseMultipartForm }, .{ "setPathValue", R.setPathValue }, .{ "pathValue", R.pathValue }, .{ "formValue", R.formValue }, .{ "cookie", R.cookie }, .{ "cookies", R.cookies }, .{ "userAgent", R.userAgent }, .{ "referer", R.referer } }) |item|
         try engine.method(all.request, item[0], item[1]);
 
     inline for (.{ .{ "path", U.path }, .{ "rawPath", U.rawPath }, .{ "rawQuery", U.rawQuery } }) |item|

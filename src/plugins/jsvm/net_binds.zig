@@ -1,5 +1,4 @@
-// Partial port of: plugins/jsvm/binds.go (BindHTTP, BindFilesystem, BindMails; missing: BindForms, multipart headers
-// of a request for fileFromMultipart, and getReader, serve, createThumb and uploadMultipart of a filesystem; Go gives
+// Partial port of: plugins/jsvm/binds.go (BindHTTP, BindFilesystem, BindMails; missing: full reader methods; Go gives
 // `expires` of a cookie as a time, here it is the text as written)
 //! `$http`, `FormData`, `$filesystem` and `$mails`. Their functions are methods of one hidden object whose target is
 //! the `State`, so they find the classes without a global.
@@ -24,7 +23,140 @@ const Bytes = []const u8;
 const max_response = 32 << 20;
 
 /// A filesystem of a script, null once closed. The script closes it, as with Go's.
-const Storage = struct { fs: ?Filesystem, files: Engine.Class(File) };
+const Storage = struct {
+    fs: ?Filesystem,
+    files: Engine.Class(File),
+
+    pub fn release(storage: *Storage) void {
+        if (storage.fs) |*fs| fs.close();
+        storage.fs = null;
+    }
+};
+
+const worker = @import("../../tools/worker.zig");
+const rooted = @import("rooted.zig");
+
+const Root = struct {
+    dir: ?std.Io.Dir,
+    io: std.Io,
+    path: Bytes,
+
+    pub fn release(root: *Root) void {
+        if (root.dir) |dir| dir.close(root.io);
+        root.dir = null;
+    }
+    fn close(root: *Root, _: *Call) void {
+        root.release();
+    }
+    fn fs(root: *Root, call: *Call) !Value {
+        if (root.dir == null) return error.Closed;
+        return call.engine.dup(call.this);
+    }
+    fn name(root: *Root, _: *Call) !Bytes {
+        if (root.dir == null) return error.Closed;
+        return root.path;
+    }
+    fn open(root: *Root, call: *Call, path: Bytes) !Value {
+        const dir = root.dir orelse return error.Closed;
+        const pool = worker.io(root.io);
+        var task = try pool.concurrent(rooted.open, .{ call.arena, root.io, dir, path });
+        return wrapReader(call, try task.await(pool));
+    }
+};
+
+fn openDirFile(io: std.Io, dir: Bytes, path: Bytes) !std.Io.File {
+    if (dir.len == 0 or !std.unicode.utf8ValidateSlice(path) or !@import("../../tools/router/static.zig").valid(path)) return error.InvalidPath;
+    const root = try directory(io, dir);
+    defer root.close(io);
+    return root.openFile(io, path, .{});
+}
+
+pub fn dirFile(call: *Call, dir: Bytes, path: Bytes) !Value {
+    const io = bindings.State.of(call.engine).io;
+    const pool = worker.io(io);
+    var task = try pool.concurrent(openDirFile, .{ io, dir, path });
+    return wrapReader(call, try task.await(pool));
+}
+
+fn wrapReader(call: *Call, file: std.Io.File) !Value {
+    const io = bindings.State.of(call.engine).io;
+    errdefer file.close(io);
+    const arena = handlerArena(call);
+    const reader = try arena.create(Reader);
+    reader.* = .{ .local = file.reader(io, try arena.alloc(u8, 8192)) };
+    return call.engine.wrapResource(bindings.State.of(call.engine).net.classes.reader, reader);
+}
+
+// Closing Storage closes its local directory only. Local readers own their
+// file descriptor and S3 readers reference the handler arena's client.
+const Reader = union(enum) {
+    local: std.Io.File.Reader,
+    stored: Filesystem.Reader,
+    file: struct { content: File.Content, io: std.Io },
+    closed,
+
+    pub fn release(reader: *Reader) void {
+        switch (reader.*) {
+            .local => |*local_reader| local_reader.file.close(local_reader.io),
+            .stored => |*stored| stored.close(),
+            .file => |*opened| opened.content.close(opened.io),
+            .closed => return,
+        }
+        reader.* = .closed;
+    }
+    fn close(reader: *Reader, _: *Call) void {
+        reader.release();
+    }
+    fn interface(reader: *Reader) !*std.Io.Reader {
+        return switch (reader.*) {
+            .local => |*local_reader| &local_reader.interface,
+            .stored => |*stored| stored.interface(),
+            .file => |*opened| opened.content.reader(),
+            .closed => return error.Closed,
+        };
+    }
+    fn read(reader: *Reader, arena: Allocator, limit: usize) !Bytes {
+        const source = try reader.interface();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        while (out.written().len < limit) {
+            _ = source.stream(&out.writer, .limited(limit - out.written().len)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+        }
+        return out.written();
+    }
+};
+
+/// Borrowed while the native call holds the script object.
+pub fn readerOf(call: *Call, value: Value) !?*std.Io.Reader {
+    const reader = try call.engine.unwrap(bindings.State.of(call.engine).net.classes.reader, value) orelse return null;
+    return try reader.interface();
+}
+
+pub fn readValue(call: *Call, value: Value, max: i64) !?Bytes {
+    const base = bindings.State.of(call.engine);
+    const reader = try call.engine.unwrap(base.net.classes.reader, value) orelse return null;
+    const limit = std.math.cast(usize, if (max == 0) 16 << 20 else @max(max, 0)) orelse return error.TooLarge;
+    const pool = worker.io(base.io);
+    var task = try pool.concurrent(Reader.read, .{ reader, call.arena, limit });
+    return try task.await(pool);
+}
+
+fn directory(io: std.Io, path: Bytes) !std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(io, path, .{});
+}
+
+pub fn openRoot(call: *Call, path: Bytes) !Value {
+    const base = bindings.State.of(call.engine);
+    const root = try base.arena.create(Root);
+    const owned = try base.arena.dupe(u8, path);
+    const pool = worker.io(base.io);
+    var task = try pool.concurrent(directory, .{ base.io, path });
+    root.* = .{ .io = base.io, .path = owned, .dir = try task.await(pool) };
+    errdefer root.release();
+    return call.engine.wrapResource(base.net.classes.root, root);
+}
 
 /// Once for each engine. It must not move.
 pub const State = struct {
@@ -32,10 +164,18 @@ pub const State = struct {
 
     pub fn init(state: *State, engine: *Engine) !void {
         state.classes = .{
+            .root = try engine.defineClass(Root, "Root"),
+            .reader = try engine.defineClass(Reader, "Reader"),
             .net = try engine.defineClass(State, "Net"),
             .file = try engine.defineClass(File, "File"),
+            .file_reader = try engine.defineClass(FileReader, "FileReader"),
             .filesystem = try engine.defineClass(Storage, "Filesystem"),
         };
+        try engine.method(state.classes.root, "open", Root.open);
+        try engine.method(state.classes.root, "fs", Root.fs);
+        try engine.method(state.classes.root, "name", Root.name);
+        try engine.method(state.classes.root, "close", Root.close);
+        try engine.method(state.classes.reader, "close", Reader.close);
         const net = state.classes.net;
         inline for (.{
             .{ "send", httpSend },                          .{ "s3", s3 },
@@ -48,7 +188,12 @@ pub const State = struct {
         try engine.property(state.classes.file, "name", F.name, F.setName);
         try engine.property(state.classes.file, "originalName", F.originalName, F.setOriginalName);
         try engine.property(state.classes.file, "size", F.size, null);
+        try engine.property(state.classes.file, "reader", F.reader, null);
+        try engine.method(state.classes.file_reader, "open", FileReader.open);
+        try engine.property(state.classes.file_reader, "bytes", FileReader.bytes, null);
         inline for (.{
+            .{ "serve", S.serve }, .{ "uploadMultipart", S.uploadMultipart },
+            .{ "getReader", S.getReader }, .{ "createThumb", S.createThumb },
             .{ "close", S.close },             .{ "exists", S.exists },
             .{ "attributes", S.attributes },   .{ "getReuploadableFile", S.getReuploadableFile },
             .{ "copy", S.copy },               .{ "list", S.list },
@@ -90,8 +235,11 @@ pub const State = struct {
 };
 
 const Classes = struct {
+    root: Engine.Class(Root),
+    reader: Engine.Class(Reader),
     net: Engine.Class(State),
     file: Engine.Class(File),
+    file_reader: Engine.Class(FileReader),
     filesystem: Engine.Class(Storage),
 };
 
@@ -119,8 +267,8 @@ const prelude_script =
     \\            s3: (...args) => net.s3(...args),
     \\            local: (dir) => net.local(dir),
     \\            fileFromPath: (path) => net.fileFromPath(path),
-    \\            fileFromBytes: (bytes, name) => net.fileFromBytes(Uint8Array.from(bytes ?? []).buffer, name),
-    \\            fileFromMultipart: (header) => net.fileFromMultipart(str(header?.filename), Uint8Array.from(header?.body ?? []).buffer),
+    \\            fileFromBytes: (bytes, name) => net.fileFromBytes(bytes, name),
+    \\            fileFromMultipart: (header) => net.fileFromMultipart(header, str(header?.filename), header?.body),
     \\            fileFromURL: (url, secTimeout) => net.fileFromURL(url, secTimeout),
     \\        },
     \\        $mails: {
@@ -257,8 +405,11 @@ fn httpSend(state: *State, call: *Call, method: Bytes, url: Bytes, headers: Valu
     if (content_type.len > 0) try sent.append(arena, .{ .name = "Content-Type", .value = content_type });
 
     var reader: std.Io.Reader = .fixed(content);
+    const verb = if (method.len == 0) "GET" else method;
+    const known = std.meta.stringToEnum(std.http.Method, verb);
     const response = try client.send(client.ctx, arena, .{
-        .method = std.meta.stringToEnum(std.http.Method, method) orelse return error.InvalidMethod,
+        .method = known orelse .GET,
+        .extension_method = if (known == null) verb else null,
         .url = url,
         .headers = sent.items,
         .body = if (content.len > 0) &reader else null,
@@ -312,10 +463,10 @@ fn fileFromPath(state: *State, call: *Call, path: Bytes) !Value {
     return wrapFile(state, call, try File.fromPath(handlerArena(call), bindings.State.of(call.engine).io, path));
 }
 
-fn newFile(state: *State, call: *Call, buffer: Value, name: Bytes, may_be_empty: bool) !Value {
+fn newFile(state: *State, call: *Call, content: Value, name: Bytes, may_be_empty: bool) !Value {
     const arena = handlerArena(call);
     const io = bindings.State.of(call.engine).io;
-    const bytes = try arena.dupe(u8, call.engine.arrayBuffer(buffer) orelse return error.InvalidArgument);
+    const bytes = try @import("http_binds.zig").bytesOf(call.engine, arena, content);
     const owned = try arena.dupe(u8, name);
     if (!may_be_empty) return wrapFile(state, call, try File.fromBytes(arena, io, bytes, owned));
     const size = std.math.cast(i64, bytes.len) orelse return error.FileTooLarge;
@@ -326,7 +477,8 @@ fn fileFromBytes(state: *State, call: *Call, buffer: Value, name: Bytes) !Value 
     return newFile(state, call, buffer, name, false);
 }
 
-fn fileFromMultipart(state: *State, call: *Call, name: Bytes, buffer: Value) !Value {
+fn fileFromMultipart(state: *State, call: *Call, header: Value, name: Bytes, buffer: Value) !Value {
+    if (try @import("http_binds.zig").headerFile(call, header)) |file| return wrapFile(state, call, file);
     return newFile(state, call, buffer, name, true);
 }
 
@@ -354,12 +506,12 @@ fn fileFromUrl(state: *State, call: *Call, url: Bytes, seconds: i64) !Value {
     };
 }
 
-fn wrapStorage(state: *State, call: *Call, fs: Filesystem) !Value {
+pub fn wrapStorage(state: *State, call: *Call, fs: Filesystem) !Value {
     var copy = fs;
     errdefer copy.close();
     const storage = try handlerArena(call).create(Storage);
     storage.* = .{ .fs = copy, .files = state.classes.file };
-    return call.engine.wrap(state.classes.filesystem, storage);
+    return call.engine.wrapResource(state.classes.filesystem, storage);
 }
 
 fn local(state: *State, call: *Call, path: Bytes) !Value {
@@ -396,6 +548,32 @@ const F = struct {
     fn size(file: *File, _: *Call) i64 {
         return file.size;
     }
+    fn reader(file: *File, call: *Call) !Value {
+        const source = try handlerArena(call).create(FileReader);
+        source.* = .{ .file = file };
+        return call.engine.wrap(bindings.State.of(call.engine).net.classes.file_reader, source);
+    }
+};
+
+/// Go's filesystem.FileReader of a file: each `open` reads it from the start.
+const FileReader = struct {
+    file: *const File,
+
+    fn open(source: *FileReader, call: *Call) !Value {
+        const io = bindings.State.of(call.engine).io;
+        const arena = handlerArena(call);
+        const reader = try arena.create(Reader);
+        const buffer = try arena.alloc(u8, 8192);
+        const pool = worker.io(io);
+        var task = try pool.concurrent(File.open, .{ source.file, io, buffer });
+        reader.* = .{ .file = .{ .content = try task.await(pool), .io = io } };
+        errdefer reader.release();
+        return call.engine.wrapResource(bindings.State.of(call.engine).net.classes.reader, reader);
+    }
+    /// Only Go's BytesReader has it.
+    fn bytes(source: *FileReader, call: *Call) !Value {
+        return if (source.file.source == .bytes) call.engine.newBytes(source.file.source.bytes) else .undef;
+    }
 };
 
 const S = struct {
@@ -403,8 +581,30 @@ const S = struct {
         return storage.fs orelse error.FilesystemClosed;
     }
     fn close(storage: *Storage, _: *Call) void {
-        if (storage.fs) |*fs| fs.close();
-        storage.fs = null;
+        storage.release();
+    }
+    fn serve(storage: *Storage, call: *Call, response: Value, request: Value, key: Bytes, name: Bytes) !void {
+        const e = try @import("http_binds.zig").requestEvent(call, response, request);
+        const fs = try open(storage);
+        try @import("../../apis/file.zig").serveStorage(e, &fs, try e.arena.dupe(u8, key), try e.arena.dupe(u8, name));
+    }
+    fn uploadMultipart(storage: *Storage, call: *Call, header: Value, key: Bytes) !void {
+        const file = try @import("http_binds.zig").headerFile(call, header) orelse return error.InvalidArgument;
+        try (try open(storage)).uploadFile(file, key);
+    }
+    fn getReader(storage: *Storage, call: *Call, key: Bytes) !Value {
+        const arena = handlerArena(call);
+        const reader = try arena.create(Reader);
+        reader.* = .{ .stored = try (try open(storage)).reader(arena, key, try arena.alloc(u8, 8192)) };
+        errdefer reader.release();
+        return call.engine.wrapResource(bindings.State.of(call.engine).net.classes.reader, reader);
+    }
+    fn createThumb(storage: *Storage, call: *Call, source: Bytes, destination: Bytes, size: Bytes) !void {
+        const base = bindings.State.of(call.engine);
+        const pool = worker.io(base.io);
+        const shared = base.app.shared;
+        var task = try pool.concurrent(Filesystem.createThumb, .{ try open(storage), call.arena, shared.gpa, source, destination, size, shared.thumbs.max_pixels });
+        try task.await(pool);
     }
     fn exists(storage: *Storage, _: *Call, key: Bytes) !bool {
         return (try open(storage)).exists(key);
@@ -439,10 +639,7 @@ const S = struct {
         return call.engine.fromJson(.{ .array = result });
     }
     fn upload(storage: *Storage, call: *Call, content: Value, key: Bytes) !void {
-        const buffer = try call.engine.get(content, "buffer");
-        defer call.engine.free(buffer);
-        const bytes = call.engine.arrayBuffer(content) orelse call.engine.arrayBuffer(buffer) orelse return error.InvalidArgument;
-        try (try open(storage)).upload(bytes, key);
+        try (try open(storage)).upload(try @import("http_binds.zig").bytesOf(call.engine, call.arena, content), key);
     }
     fn uploadFile(storage: *Storage, call: *Call, file: Value, key: Bytes) !void {
         const found = try call.engine.unwrap(storage.files, file) orelse return error.InvalidArgument;

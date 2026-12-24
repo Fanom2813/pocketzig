@@ -8,6 +8,160 @@
     }
     const plainCopy = (value) => JSON.parse(JSON.stringify(value))
 
+    class Context {
+        #parent
+        #key
+        #value
+        constructor(parent, key, value) {
+            if (parent instanceof Context) this.#parent = parent
+            this.#key = key
+            this.#value = value
+        }
+        value(key) { return key != null && key === this.#key ? this.#value : this.#parent?.value(key) ?? null }
+        deadline() { return this.#parent?.deadline() ?? [null, false] }
+        err() { return this.#parent?.err() ?? null }
+    }
+    class TimeoutContext extends Context {
+        #end
+        #error
+        constructor(seconds, parent) {
+            super(parent)
+            if (!Number.isFinite(seconds)) throw new Error("ContextWithTimeout first argument must be a valid duration number in seconds")
+            const [limit, ok] = super.deadline()
+            const end = new DateTime().add(Math.trunc(seconds) * 1e9)
+            this.#end = ok && limit.before(end) ? limit : end
+        }
+        deadline() { return [this.#end, true] }
+        cancel() { this.#error ??= this.err() ?? new Error("context canceled") }
+        err() {
+            return this.#error ?? super.err() ?? (Date.now() >= this.#end.unixMilli() ? new Error("context deadline exceeded") : null)
+        }
+    }
+
+    const stringify = globalThis.toString
+    function toBytes(value, limit) {
+        const raw = n.read(value, limit)
+        if (raw !== undefined) return Array.from(new Uint8Array(raw))
+        if (Array.isArray(value)) return Array.from(Uint8Array.from(value))
+        if (ArrayBuffer.isView(value)) return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+        return Array.from(new Uint8Array(value instanceof ArrayBuffer ? value : n.encode(stringify(value))))
+    }
+    function readerToString(reader, limit) {
+        const bytes = n.read(reader, limit)
+        if (bytes !== undefined) return stringify(bytes)
+        if (typeof reader !== "string") throw new TypeError("expected reader")
+        return stringify(new Uint8Array(n.encode(reader)).subarray(0, Math.max(0, limit || 16 << 20)))
+    }
+    Object.assign(globalThis, {
+        Context, TimeoutContext, toBytes, readerToString,
+        SubscriptionMessage: class SubscriptionMessage {
+            constructor(data) { this.name = data?.name ?? ""; this.data = toBytes(data?.data) }
+        },
+        MailerMessage: class MailerMessage {
+            constructor(data) {
+                Object.assign(this, { from: {}, to: [], bcc: [], cc: [], subject: "", html: "", text: "",
+                    headers: {}, attachments: {}, inlineAttachments: {} }, data)
+            }
+            toJSON() {
+                const address = a => ({ Name: a.name ?? "", Address: a.address ?? "" })
+                return { ...this, from: address(this.from), to: this.to.map(address), bcc: this.bcc.map(address), cc: this.cc.map(address) }
+            }
+        },
+        Command: class Command { constructor(data) { Object.assign(this, data) } },
+    })
+
+    class AppleClientSecretCreateForm {
+        #app
+        clientId = ""
+        teamId = ""
+        keyId = ""
+        privateKey = ""
+        duration = 0
+        constructor(app) { this.#app = app }
+        validate() {
+            if (!this.clientId) throw new Error("clientId: cannot be blank.")
+            for (const field of ["teamId", "keyId"]) {
+                if (this[field].length !== 10) throw new Error(field + ": the length must be exactly 10.")
+            }
+            if (!/-----BEGIN PRIVATE KEY-----[\s\S]+-----END PRIVATE KEY-----/.test(this.privateKey)) throw new Error("privateKey: must be in a valid format.")
+            if (!(this.duration >= 1 && this.duration <= 15777000)) throw new Error("duration: must be between 1 and 15777000.")
+        }
+        submit() {
+            this.validate()
+            return n.appleSecret(this.#app, this.clientId, this.teamId, this.keyId, this.privateKey, this.duration)
+        }
+    }
+    class TestS3FilesystemForm {
+        #app
+        filesystem = ""
+        constructor(app) { this.#app = app }
+        validate() {
+            if (!this.filesystem) throw new Error("filesystem: cannot be blank.")
+            if (!["storage", "backups"].includes(this.filesystem)) throw new Error("filesystem: must be a valid value.")
+        }
+        submit() { this.validate(); n.testStorage(this.#app, this.filesystem === "backups") }
+    }
+    class TestEmailSendForm {
+        #app
+        collection = ""
+        email = ""
+        template = ""
+        constructor(app) { this.#app = app }
+        #run(submit) {
+            if (!["verification", "password-reset", "email-change", "otp", "login-alert"].includes(this.template)) throw new Error("template: must be a valid value.")
+            n.testMail(this.#app, this.collection, this.email, this.template, submit)
+        }
+        validate() { this.#run(false) }
+        submit() { this.#run(true) }
+    }
+    class RecordUpsertForm {
+        #app
+        #record
+        #access = 0
+        #password = ""
+        #confirm = ""
+        #old = ""
+        constructor(app, record) { this.#app = app; this.#record = record }
+        setApp(app) { this.#app = app }
+        setRecord(record) { this.#record = record }
+        resetAccess() { this.#access = 0 }
+        grantManagerAccess() { this.#access = 1 }
+        grantSuperuserAccess() { this.#access = 2 }
+        hasManageAccess() { return this.#access !== 0 }
+        load(data) {
+            const r = this.#record, auth = r.collection().isAuth()
+            for (const [key, value] of Object.entries(data)) {
+                if (key === "expand") continue
+                if (auth) {
+                    if (key === "password") this.#password = String(value ?? "")
+                    if (key === "passwordConfirm") { this.#confirm = String(value ?? ""); continue }
+                    if (key === "oldPassword") { this.#old = String(value ?? ""); continue }
+                }
+                const field = r.setIfFieldExists(key, value)
+                if (this.#access !== 2 && field?.hidden && !(auth && field.name === "password"))
+                    r.setRaw(field.name, r.original().getRaw(field.name))
+            }
+        }
+        drySubmit(callback) { n.drySubmit(this.#app, this.#record, callback) }
+        submit() {
+            const r = this.#record
+            if (r.collection().isAuth()) {
+                const original = r.original(), fresh = r.isNew(), manage = this.hasManageAccess()
+                if (!manage && !fresh && r.email() !== original.email()) throw new Error("email: Values don't match.")
+                if (!manage && r.verified() !== original.verified()) throw new Error("verified: Values don't match.")
+                const plain = r.getString("password")
+                if (!plain || plain === this.#password) {
+                    if (!this.#password && (fresh || this.#confirm || this.#old)) throw new Error("password: cannot be blank.")
+                    if (!this.#confirm && (fresh || this.#password || this.#old)) throw new Error("passwordConfirm: cannot be blank.")
+                    if (this.#confirm !== this.#password) throw new Error("passwordConfirm: Values don't match.")
+                    if (!fresh && !manage && this.#password && (!this.#old || !original.validatePassword(this.#old))) throw new Error("oldPassword: Missing or invalid old password.")
+                }
+            }
+            this.#app.save(r)
+        }
+    }
+    Object.assign(globalThis, { AppleClientSecretCreateForm, TestS3FilesystemForm, TestEmailSendForm, RecordUpsertForm })
+
     // Fields.
 
     const fieldTypes = {
@@ -126,6 +280,15 @@
             collection.__loaded = true
             return collection
         }
+        addIndex(name, unique, columns, where) { this.indexes = n.collectionIndex(this.name, this.indexes, "add", name, unique, columns, where) }
+        removeIndex(name) { this.indexes = n.collectionIndex(this.name, this.indexes, "remove", name) }
+        getIndex(name) { return n.collectionIndex(this.name, this.indexes, "get", name) }
+        integrityChecks(enable) { hidden(this, { __integrityChecks: !!enable }) }
+        tableName() { return "_collections" }
+        baseFilesPath() { return this.id }
+        string() { return n.collectionBytes(this, true) }
+        marshalJSON() { return n.collectionBytes(this, false) }
+        unmarshalJSON(bytes) { fill(this, JSON.parse(n.collectionRead(this, bytes))) }
         isBase() { return this.type === "base" }
         isAuth() { return this.type === "auth" }
         isView() { return this.type === "view" }
@@ -542,7 +705,76 @@
             string: () => [name, ...args].join(" "),
         }
     }
-    for (const name of ["dirFS", "openRoot", "openInRoot"]) $os[name] = () => { throw new Error("$os." + name + " is not available yet") }
+    $os.openRoot = path => n.openRoot(path)
+    $os.openInRoot = (dir, path) => {
+        const root = n.openRoot(dir)
+        try { return root.open(path) } finally { root.close() }
+    }
+    $os.dirFS = dir => {
+        dir = String(dir)
+        return { __dir: dir, open: path => n.dirFile(dir, path) }
+    }
+
+    // Node's Buffer, made when a script first names it.
+    const makeBuffer = () => {
+        const encodingOf = (name) => {
+            const kind = String(name ?? "utf8").toLowerCase()
+            if (kind === "utf-8") return "utf8"
+            if (kind === "utf8" || kind === "hex" || kind === "base64" || kind === "base64url") return kind
+            throw new TypeError("Unknown encoding: " + name)
+        }
+        class Buffer extends Uint8Array {
+            static from(value, offsetOrEncoding, length) {
+                if (typeof value === "string") return new Buffer(n.decodeText(value, encodingOf(offsetOrEncoding)))
+                if (value instanceof ArrayBuffer) return new Buffer(value, offsetOrEncoding ?? 0, length)
+                if (value?.type === "Buffer" && Array.isArray(value.data)) value = value.data
+                return super.from(value)
+            }
+            static alloc(size, fill, encoding) {
+                const out = new Buffer(size)
+                if (fill !== undefined) out.fill(fill, 0, out.length, encoding)
+                return out
+            }
+            static concat(list, length) {
+                const out = new Buffer(length ?? list.reduce((sum, part) => sum + part.length, 0))
+                let at = 0
+                for (const part of list) {
+                    if (at >= out.length) break
+                    out.set(part.subarray(0, out.length - at), at)
+                    at += part.length
+                }
+                return out
+            }
+            static byteLength(value, encoding) {
+                return typeof value === "string" ? n.decodeText(value, encodingOf(encoding)).byteLength : value.byteLength
+            }
+            static isBuffer(value) { return value instanceof Buffer }
+            equals(other) {
+                if (!(other instanceof Uint8Array)) throw new TypeError("The argument must be a Buffer or Uint8Array")
+                return this.length === other.length && this.every((byte, i) => byte === other[i])
+            }
+            fill(value, start = 0, end = this.length, encoding) {
+                if (typeof value !== "string" && !(value instanceof Uint8Array)) return super.fill(value, start, end)
+                const source = typeof value === "string" ? Buffer.from(value, encoding) : value
+                if (source.length === 0) return super.fill(0, start, end)
+                for (let i = start; i < Math.min(end, this.length); i++) this[i] = source[(i - start) % source.length]
+                return this
+            }
+            // As Node, a part of the same memory.
+            slice(start, end) { return this.subarray(start, end) }
+            toString(encoding, start = 0, end = this.length) {
+                return n.encodeText(this.subarray(start, end), encodingOf(encoding))
+            }
+            toJSON() { return { type: "Buffer", data: Array.from(this) } }
+        }
+        return Buffer
+    }
+    const keepBuffer = (value) => Object.defineProperty(globalThis, "Buffer", { value, writable: true, configurable: true })
+    Object.defineProperty(globalThis, "Buffer", {
+        configurable: true,
+        get() { const made = makeBuffer(); keepBuffer(made); return made },
+        set: keepBuffer,
+    })
 
     Object.assign(globalThis, {
         $dbx, $filepath, $os, DynamicModel, arrayOf, unmarshal, Field, FieldsList, Collection,

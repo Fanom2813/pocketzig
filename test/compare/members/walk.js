@@ -1,0 +1,36 @@
+const skip = new Set(["constructor","__proto__","__defineGetter__","__defineSetter__","__lookupGetter__","__lookupSetter__","hasOwnProperty","isPrototypeOf","propertyIsEnumerable","toLocaleString","toString","valueOf","length","name","caller","arguments","apply","bind","call","prototype"])
+function names(o) { const s = new Set(); let p = o, d = 0
+  while (p && p !== Object.prototype && p !== Function.prototype && p !== Array.prototype && d++ < 8) { let l = []; try { l = Object.getOwnPropertyNames(p) } catch (_) {}; for (const k of l) if (!skip.has(k) && !k.startsWith("__")) s.add(k); try { p = Object.getPrototypeOf(p) } catch (_) { break } }
+  return [...s].sort() }
+function kind(o, k) { try { const v = o[k]; return v === null ? "null" : typeof v === "object" ? "object" : typeof v } catch (x) { return "throws" } }
+function show(out, path, o) { if (o === null || o === undefined) { out.push(path + " = " + o); return }
+  if (typeof o !== "object" && typeof o !== "function") { out.push(path + " : " + typeof o); return }
+  for (const k of names(o)) if (!/^\d+$/.test(k)) out.push(path + "." + k + " : " + kind(o, k)) }
+function ev(name, e) { const out = []; show(out, name, e)
+  for (const k of ["auth","result","results","client","message","settings","record","records","collection","request","response","oldSettings","newSettings","oAuth2User","providerClient","subscriptions","app"]) { let v; try { v = e[k] } catch (_) { continue }; if (v && typeof v === "object" && ["result","client","message","oAuth2User"].includes(k)) show(out, name + "." + k, v) }
+  console.log("EV " + out.join("\nEV ")) }
+function main(e) { const out = []; const bad = (e.request.url.query().get("skip") || "").split("|"); const t = (p, f) => { if (bad.includes(p)) return; console.log("AT " + p); let o; try { o = f() } catch (x) { out.push(p + " THROWS " + String(x).slice(0, 90)); return }; show(out, p, o) }
+  const builtin = new Set("Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError globalThis JSON Math Intl ArrayBuffer Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array Uint8ClampedArray BigUint64Array BigInt64Array DataView Map BigInt Set WeakMap WeakSet WeakRef Proxy Reflect FinalizationRegistry decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN Iterator SharedArrayBuffer Atomics InternalError Float16Array DOMException performance queueMicrotask navigator".split(" "))
+  const G = Object.getOwnPropertyNames(globalThis).filter(k => !builtin.has(k)).sort()
+  for (const k of G) { console.log("AT " + k); out.push("global " + k + " : " + kind(globalThis, k)); const v = globalThis[k]
+    if (k.startsWith("$") || k === "console" || k === "process") { show(out, k, v); if (v && typeof v === "object") for (const n of names(v)) { try { const w = v[n]; if (w && typeof w === "object" && k !== "$app" && !bad.includes(k + "." + n)) show(out, k + "." + n, w) } catch (_) {} } }
+    else if (/^[A-Z]/.test(k) && typeof v === "function") t("new " + k, () => new v()) }
+  const app = $app, users = app.findCollectionByNameOrId("users")
+  t("collection", () => users); t("base collection", () => new Collection({ type: "base", name: "x" })); t("view collection", () => new Collection({ type: "view", name: "x" }))
+  t("fields", () => users.fields); for (const f of ["password","email","avatar"]) t("field " + f, () => users.fields.getByName(f))
+  for (const k of ["passwordAuth","otp","mfa","oauth2","authToken","authAlert","verificationTemplate"]) t("collection." + k, () => users[k])
+  const rec = () => { const r = new Record(users); r.set("email", "q@example.com"); return r }
+  t("record", rec); t("record dates", () => app.findFirstRecordByFilter("users", "id!=''").get("created")); t("DateTime.time", () => new DateTime().time())
+  t("e", () => e); t("e.request", () => e.request); t("e.request.url", () => e.request.url); t("e.request.url.query", () => e.request.url.query()); t("e.request.header", () => e.request.header); t("e.response", () => e.response); t("e.request.body", () => e.request.body)
+  t("e.requestInfo", () => e.requestInfo()); t("e.request.context", () => e.request.context()); t("multipartForm", () => e.request.multipartForm); t("fileHeader", () => e.request.multipartForm.file.f[0]); t("findUploadedFiles", () => e.findUploadedFiles("f")[0]); t("formFile", () => e.request.formFile("f")); t("e.cookie", () => e.request.cookie("a")); t("e.request.tls", () => e.request.tls)
+  t("app.store", () => app.store()); t("app.settings", () => app.settings()); for (const k of ["meta","smtp","s3","backups","logs","rateLimits","trustedProxy","batch"]) t("settings." + k, () => app.settings()[k])
+  t("app.logger", () => app.logger()); t("app.cron", () => app.cron()); t("cron job", () => app.cron().jobs()[0]); t("mailClient", () => app.newMailClient()); t("filesystem", () => app.newFilesystem()); t("broker", () => app.subscriptionsBroker()); t("app.onRecordCreate", () => app.onRecordCreate()); t("app.context", () => app.context())
+  t("app.db", () => app.db()); t("query select", () => app.db().select("id").from("users")); t("newQuery", () => app.db().newQuery("select 1")); t("app.recordQuery", () => app.recordQuery("users")); t("concurrentDB", () => app.concurrentDB()); t("insert", () => app.db().insert("users", {})); t("logQuery", () => app.logQuery()); t("tx app", () => { let k; app.runInTransaction(x => { k = x }); return k }); t("txInfo", () => { let k; app.runInTransaction(x => { k = x.txInfo() }); return k })
+  for (const [n, f] of Object.entries({ hashExp: () => $dbx.hashExp({ a: 1 }), exp: () => $dbx.exp("1=1"), in: () => $dbx.in("a", 1), like: () => $dbx.like("a", "b"), not: () => $dbx.not($dbx.exp("1=1")), and: () => $dbx.and($dbx.exp("1")), between: () => $dbx.between("a", 1, 2), exists: () => $dbx.exists($dbx.exp("1")) })) t("dbx." + n, f)
+  t("file", () => $filesystem.fileFromBytes([1], "a.txt")); t("local fs", () => $filesystem.local("/tmp/none")); t("file.reader", () => $filesystem.fileFromBytes([1], "a.txt").reader); t("opened file", () => $filesystem.fileFromBytes([1], "a.txt").reader.open())
+  t("http result", () => $http.send({ url: "http://" + e.request.host + "/api/health" })); t("http cookies", () => Object.values($http.send({ url: "http://" + e.request.host + "/api/health" }).cookies)[0])
+  t("template", () => $template.loadString("a")); t("exec", () => $os.cmd("true")); t("stat", () => $os.stat("/tmp")); t("dirEntry", () => $os.readDir("/")[0]); t("openRoot", () => $os.openRoot("/tmp")); t("dirFS", () => $os.dirFS("/tmp"))
+  t("apiError", () => new BadRequestError("a", { x: 1 })); t("thrown", () => { try { app.findRecordById("users", "none") } catch (x) { return x } }); t("authOrigin", () => app.findAllAuthOriginsByRecord(rec())); t("newOTP", () => new OTP(app)); 
+  t("parseJWT", () => $security.parseUnverifiedJWT("eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.x")); t("mailer message", () => new MailerMessage({ from: { address: "a@b.co" } }))
+  return out.join("\n") }
+module.exports = { ev, main }

@@ -100,6 +100,7 @@ pub const PocketBase = struct {
     root: *Command,
     plugins: std.ArrayList(Plugin) = .empty,
     public: ?Public = null,
+    watch_hooks: ?Bytes = null,
     /// The hooks of the requests, bound from `Plugin.bind` and dropped with the app.
     requests: request_hooks.Hooks,
     /// What the app sends requests with: S3, sign-in providers, `$http`.
@@ -196,6 +197,11 @@ pub const PocketBase = struct {
             return pb.root.fail("{t}", .{err});
         };
         defer pb.terminate();
+        var watcher: ?@import("plugins/jsvm/watch.zig").Watch = if (pb.watch_hooks) |path|
+            if (pb.app) |app| @import("plugins/jsvm/watch.zig").start(app, path) else null
+        else
+            null;
+        defer if (watcher) |*task| task.stop(pb.io);
         try pb.runUntilStopped(streams);
     }
 
@@ -232,6 +238,7 @@ pub const PocketBase = struct {
     fn bindPlugins(app: App) anyerror!void {
         const pb = binding.?; // set by `bootstrap` around the call
         app.shared.dev = pb.dev;
+        app.shared.encryption_env = pb.encryption_env;
         app.shared.return_memory = returnMemory;
         app.shared.safe_http = pb.safe_http.interface();
         app.shared.ui_stylesheet = pb.config.ui_stylesheet;
@@ -365,10 +372,13 @@ fn probe(io: Io, command: *Command, address: Io.net.IpAddress, text: Bytes) !voi
             target = .{ .ip4 = .loopback(ip.port) };
         },
     }
-    if (target.connect(io, .{ .mode = .stream })) |stream| {
+    // Linux closes the port of a killed server a moment after its process is gone (io_uring), and whoever starts it
+    // again may be faster: 20 ms, seen up to a second under load.
+    for (0..40) |_| {
+        const stream = target.connect(io, .{ .mode = .stream }) catch break;
         stream.close(io);
-        return command.fail("listen tcp {s}: bind: address already in use", .{text});
-    } else |_| {}
+        try io.sleep(.fromMilliseconds(25), .awake);
+    } else return command.fail("listen tcp {s}: bind: address already in use", .{text});
     var server = address.listen(io, .{ .reuse_address = true }) catch |err|
         return command.fail("listen tcp {s}: bind: {t}", .{ text, err });
     server.deinit(io);

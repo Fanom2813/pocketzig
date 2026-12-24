@@ -6,6 +6,18 @@ customers, so their speed changes. opt1 to opt8 are the rounds of improvement, t
 Speed is processor work per request (thousands of instructions, program only), because seconds change too much from run to run.
 Fewer is better. The bytes of every answer were the same before and after (md5).
 
+## 2026-12-24, lab, 30 minutes at full load, killing the server, and starting again on the same port
+
+`bench/soak`, 256 connections for 30 minutes, 3 processors, request logs off: 124,500,965 requests, 69,000 a second, none failed. 38 us of
+processor time for each. The slowest answer took 384 ms. Memory was 101-105 MB from the first minutes to the end and 104 MB after 5 s of rest.
+6,223,194 records at the end, `quick_check` ok.
+
+Killed (SIGKILL) 60 times while 32 visitors were writing: 315,061 new, 69,648 changed and 44,446 deleted records had been confirmed. None was
+lost, none had an old value, none came back. `integrity_check` was ok. The slowest start took 375 ms. A power cut was not tested.
+
+Started again at once after a kill: 23 of 25 starts used to fail with "address already in use", because Linux holds the port of an io_uring
+server for some milliseconds more. Now a start waits for it for up to a second: 0 of 25 failed.
+
 ## 2026-12-24, lab, 5 minutes of mixed traffic for each server, version 88f3b80
 
 `bench/soak`, 256 connections, one after the other: PocketZig 5 minutes, PocketBun 5, PocketBase 5, PocketZig again 2. Same 3 processors,

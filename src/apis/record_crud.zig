@@ -235,6 +235,32 @@ fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
 }
 
+/// Apply one file field and its prepend and append modifiers, borrowing request storage.
+pub fn bindUploads(e: *Event, record: *Record, name: Bytes, has_value: bool) !bool {
+    var changed = false;
+    for ([_]Bytes{ name, try e.arena.print("+{s}", .{name}), try e.arena.print("{s}+", .{name}) }) |key| {
+        const files = e.findUploadedFiles(key) catch |err| switch (err) {
+            error.MissingFile => continue,
+            else => return err,
+        };
+        var items: std.ArrayList(@import("../core/value.zig").FileItem) = .empty;
+        if (eq(key, name) and has_value)
+            try items.appendSlice(e.arena, try record.getRaw(name).fileItems(e.arena));
+        for (files) |part| {
+            const file = try e.arena.create(@import("../tools/filesystem/file.zig"));
+            file.* = .{
+                .name = part.name, .original_name = part.original_name,
+                .size = std.math.cast(i64, part.size) orelse return error.TooLarge,
+                .source = if (part.disk == null) .{ .bytes = part.memory } else .{ .multipart = part },
+            };
+            try items.append(e.arena, .{ .file = file });
+        }
+        _ = try record.setIfFieldExists(key, .{ .files = items.items });
+        changed = true;
+    }
+    return changed;
+}
+
 fn loadBody(a: *ApiEvent, record: *Record) !void {
     const info = try a.requestInfo();
     const e = a.event;
@@ -248,31 +274,8 @@ fn loadBody(a: *ApiEvent, record: *Record) !void {
         }
         if (body.get(name)) |v| _ = try record.setIfFieldExists(name, .fromJson(v));
         if (field.* != .file or e.uploads.items.len == 0) continue;
-        for ([_]Bytes{ name, try e.arena.print("+{s}", .{name}), try e.arena.print("{s}+", .{name}) }) |key| {
-            const files = e.findUploadedFiles(key) catch |err| switch (err) {
-                error.MissingFile => continue,
-                else => return err,
-            };
-            var items: std.ArrayList(@import("../core/value.zig").FileItem) = .empty;
-            if (eq(key, name) and info.body.get(name) != null)
-                try items.appendSlice(e.arena, try record.getRaw(name).fileItems(e.arena));
-            for (files) |part| {
-                const file = try e.arena.create(@import("../tools/filesystem/file.zig"));
-                const bytes = if (part.disk == null) part.memory else blk: {
-                    const buffer = try e.arena.alloc(u8, part.size);
-                    if (try part.readAt(a.app.io(), 0, buffer) != buffer.len) return error.ReadFailed;
-                    break :blk buffer;
-                };
-                file.* = .{
-                    .name = part.name, .original_name = part.original_name,
-                    .size = std.math.cast(i64, part.size) orelse return error.TooLarge,
-                    .source = .{ .bytes = bytes },
-                };
-                try items.append(e.arena, .{ .file = file });
-            }
-            _ = try record.setIfFieldExists(key, .{ .files = items.items });
+        if (try bindUploads(e, record, name, info.body.get(name) != null))
             try body.put(e.arena, name, try record.getRaw(name).toJson(e.arena));
-        }
     }
     // Setters such as "field:autogenerate"; "+field", "field+" and "field-" are resolved above.
     for (body.keys(), body.values()) |key, v| {

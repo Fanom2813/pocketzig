@@ -1,5 +1,5 @@
-// Partial port of: plugins/jsvm/jsvm.go (missing: watching the hooks dir, the types file, OnInit)
-// Partial port of: plugins/jsvm/binds.go (hooksBinds, cronBinds; missing: routerBinds)
+// Partial port of: plugins/jsvm/jsvm.go (missing: non-Linux hooks watching, OnInit)
+// Partial port of: plugins/jsvm/binds.go (hooksBinds, cronBinds; routerBinds in http_binds.zig)
 //! The hooks of `pb_hooks`: the files run once in a loader engine, which keeps each handler as its source text.
 //! A hook runs the handler in an engine of the pool.
 const std = @import("std");
@@ -8,12 +8,16 @@ pub const migrations = @import("migrations.zig");
 const Engine = @import("engine.zig");
 const pool_module = @import("Pool.zig");
 const bindings = @import("bindings.zig");
+const mail_binds = @import("mail_binds.zig");
+const mailer = @import("../../tools/mailer/mailer.zig");
+const templates = @import("template_binds.zig");
 const cron = @import("../../tools/cron.zig");
 const Modules = @import("modules.zig").Modules;
 const events = @import("../../core/events.zig");
 const App = @import("../../core/App.zig");
 const Record = @import("../../core/Record.zig");
 const Collection = @import("../../core/Collection.zig");
+const RequestInfo = @import("../../core/request_info.zig");
 const Value = Engine.Value;
 const Call = Engine.Call;
 const Allocator = std.mem.Allocator;
@@ -50,6 +54,7 @@ pub const hook_names = [_][:0]const u8{
     "onSettingsListRequest",               "onSettingsUpdateRequest",            "onSettingsReload",
     "onFileDownloadRequest",               "onFileTokenRequest",                 "onRecordAuthRequest",
     "onRecordAuthWithPasswordRequest",     "onRecordAuthRefreshRequest",         "onRecordRequestPasswordResetRequest",
+    "onRecordAuthWithOAuth2Request",
     "onRecordConfirmPasswordResetRequest", "onRecordRequestVerificationRequest", "onRecordConfirmVerificationRequest",
     "onRecordRequestEmailChangeRequest",   "onRecordConfirmEmailChangeRequest",  "onRecordRequestOTPRequest",
     "onRecordAuthWithOTPRequest",          "onRecordsListRequest",               "onRecordViewRequest",
@@ -60,11 +65,22 @@ pub const hook_names = [_][:0]const u8{
 };
 
 /// "onRecordAuthWithOTPRequest" is "on_record_auth_with_otp_request".
-fn snakeCase(comptime name: []const u8) []const u8 {
+pub fn snakeCase(comptime name: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(10_000);
         var result: []const u8 = "";
+        var skip: usize = 0;
         for (name, 0..) |char, i| {
+            if (skip > 0) {
+                skip -= 1;
+                continue;
+            }
+            // One word, which the letters do not say.
+            if (std.mem.startsWith(u8, name[i..], "OAuth2")) {
+                result = result ++ "_oauth2";
+                skip = "OAuth2".len - 1;
+                continue;
+            }
             if (std.ascii.isUpper(char)) {
                 const after_lower = i > 0 and !std.ascii.isUpper(name[i - 1]);
                 const before_lower = i + 1 < name.len and std.ascii.isLower(name[i + 1]);
@@ -81,6 +97,8 @@ pub const Config = struct {
     pool: pool_module.Options = .{ .max_depth = 64, .engine = .{ .error_text = bindings.errorText, .stack_size = 8 << 20 } },
     /// Gets why `init` failed to run a file, in `gpa`; the caller frees it.
     diagnostic: ?*Bytes = null,
+    /// Go's HooksWatch: a file that can not run is reported and the others still load, since a change of it restarts the program.
+    skip_broken: bool = false,
 };
 
 const Registration = struct {
@@ -112,6 +130,8 @@ fn Held(comptime Event: type) type {
         object_of: ?*Record = null,
         /// The nesting of the handler: what an inner one makes ends with that one.
         level: u32,
+        /// The message and meta of a mail that the script has.
+        lent: mail_binds.Lent = .{},
     };
 }
 
@@ -131,7 +151,7 @@ const event_types: []const type = blk: {
     var types: []const type = &.{};
     outer: for (@typeInfo(events.Hooks).@"struct".field_types) |HookType| {
         const Event = EventOf(HookType);
-        if (!isBindable(Event)) continue;
+        if (!isBindable(Event) or Event == events.RealtimeMessageEvent) continue;
         for (types) |T| if (T == Event) continue :outer;
         types = types ++ &[_]type{Event};
     }
@@ -202,6 +222,7 @@ pub const HookState = struct {
         state.plugin = context.plugin;
         state.migrating = null;
         try state.base.init(context.app, state.arena.allocator(), engine);
+        state.base.templates.shared = if (context.plugin) |plugin| &plugin.templates else null;
         inline for (event_types, 0..) |Event, i| state.event_classes[i] = try bindEvent(engine, Event);
         try state.addSamples(engine);
         try state.modules.bind(engine, HookState, context.cwd, context.hooks_dir);
@@ -210,6 +231,7 @@ pub const HookState = struct {
         state.app_object = try engine.get(global, "$app");
         state.global = engine.dup(global);
         if (context.plugin != null) {
+            state.base.cron_add = schedulerAdd;
             try engine.setFunction(global, "cronAdd", cronAdd);
             try engine.setFunction(global, "cronRemove", cronRemove);
         }
@@ -277,6 +299,10 @@ fn bindEvent(engine: *Engine, comptime Event: type) !Engine.Class(Held(Event)) {
     const class = try engine.defineClass(Held(Event), "Event");
     const E = struct {
         fn next(held: *Held(Event), call: *Call) !void {
+            const is_mail = comptime has(Event, "message", *mailer.Message);
+            if (is_mail) try mail_binds.apply(Event, held.event, &held.lent, call);
+            // The handlers after this one may change the message: it is read again when asked for.
+            defer if (is_mail) held.lent.deinit(call.engine);
             held.chain.next() catch |err| {
                 if (comptime !has(Event, "failure", *events.Failure)) return err;
                 const failure = held.event.failure;
@@ -311,6 +337,9 @@ fn bindEvent(engine: *Engine, comptime Event: type) !Engine.Class(Held(Event)) {
                 .custom => .nil,
             };
         }
+        fn isRestart(held: *Held(Event), _: *Call) bool {
+            return held.event.is_restart;
+        }
         fn kind(held: *Held(Event), _: *Call) Bytes {
             return @tagName(held.event.type);
         }
@@ -321,9 +350,40 @@ fn bindEvent(engine: *Engine, comptime Event: type) !Engine.Class(Held(Event)) {
     };
     try engine.method(class, "next", E.next);
     try engine.property(class, "app", E.app, null);
+    if (comptime has(Event, "message", *mailer.Message)) try mail_binds.bind(engine, Held(Event), Event, class);
+    if (comptime has(Event, "request_info", *const RequestInfo)) {
+        const Info = struct {
+            fn requestInfo(held: *Held(Event), call: *Call) !Value {
+                const js = call.engine;
+                const info = held.event.request_info;
+                const result = try http_binds.requestInfoValue(js, held.event.arena, info);
+                errdefer js.free(result);
+                try js.set(result, "auth", if (info.auth) |record| try bindings.wrapRecord(js, record) else .nil);
+                const global = js.global();
+                defer js.free(global);
+                const finish = try js.get(global, "__pbRequestInfo");
+                defer js.free(finish);
+                js.free(try js.call(finish, .undef, &.{result}));
+                return result;
+            }
+        };
+        try engine.property(class, "requestInfo", Info.requestInfo, null);
+    }
+    if (comptime has(Event, "record", *Record) or has(Event, "collection", *Collection) or has(Event, "model", events.Model)) {
+        const Tags = struct {
+            fn tags(held: *Held(Event), call: *Call) ![]const Bytes {
+                const event = held.event;
+                if (comptime has(Event, "record", *Record)) return call.arena.dupe(Bytes, &events.recordTags(event.record));
+                if (comptime has(Event, "collection", *Collection)) return events.collectionTags(call.arena, event.collection);
+                if (comptime has(Event, "model", events.Model)) return event.model.tags(call.arena);
+            }
+        };
+        try engine.method(class, "tags", Tags.tags);
+    }
     if (comptime has(Event, "record", *Record)) try engine.property(class, "record", E.record, null);
     if (comptime has(Event, "collection", *Collection)) try engine.property(class, "collection", E.collection, null);
     if (comptime has(Event, "model", events.Model)) try engine.property(class, "model", E.model, null);
+    if (comptime has(Event, "is_restart", bool)) try engine.property(class, "isRestart", E.isRestart, null);
     if (comptime has(Event, "type", events.EventType)) try engine.property(class, "type", E.kind, null);
     if (comptime has(Event, "err", ?anyerror) and has(Event, "failure", *events.Failure)) try engine.property(class, "error", E.failed, null);
     return class;
@@ -342,7 +402,17 @@ const CronJob = struct {
 
     fn run(context: ?*anyopaque) void {
         const job: *CronJob = @ptrCast(@alignCast(context.?)); // set by `cronAdd`
-        job.execute() catch |err| log.err("[cronAdd] failed to execute cron job {s}: {t}", .{ job.id, err });
+        job.execute() catch |err| job.report(@errorName(err));
+    }
+
+    fn report(job: *CronJob, message: Bytes) void {
+        const title = "[cronAdd] failed to execute cron job";
+        if (job.plugin.app.shared.logger) |writer| {
+            writer.log(.err, title, &.{
+                .{ .key = "jobId", .value = .{ .string = job.id } },
+                .{ .key = "error", .value = .{ .string = message } },
+            });
+        } else log.err(title ++ " {s}: {s}", .{ job.id, message });
     }
 
     fn execute(job: *CronJob) !void {
@@ -376,7 +446,7 @@ const CronJob = struct {
         try engine.set(global, "$app", engine.dup(state.app_object));
         call(engine, function) catch |err| {
             if (err != error.Script) return err;
-            log.err("[cronAdd] failed to execute cron job {s}: {s}", .{ job.id, engine.thrown.message });
+            job.report(engine.thrown.message);
         };
     }
 
@@ -399,6 +469,15 @@ const CronJob = struct {
 };
 
 fn cronAdd(call: *Call, id: Bytes, expression: Bytes, handler: Value) !void {
+    return registerJob(call, id, expression, handler, true);
+}
+
+/// `$app.cron().add`, which gives the error of the scheduler itself.
+fn schedulerAdd(call: *Call, id: Bytes, expression: Bytes, handler: Value) !void {
+    return registerJob(call, id, expression, handler, false);
+}
+
+fn registerJob(call: *Call, id: Bytes, expression: Bytes, handler: Value, global: bool) !void {
     const state = HookState.of(call.engine);
     const plugin = state.plugin orelse return;
     const text = try call.engine.string(call.arena, handler);
@@ -419,6 +498,7 @@ fn cronAdd(call: *Call, id: Bytes, expression: Bytes, handler: Value) !void {
     plugin.app.cron().add(id, expression, .{ .ctx = job, .run = CronJob.run, .free = CronJob.free }, &diagnostic) catch |err| {
         // `add` has freed the job.
         const reason = if (diagnostic.message().len > 0) diagnostic.message() else @errorName(err);
+        if (!global) return bindings.raise(call.engine, err, reason, null);
         return call.engine.throw(try call.engine.newString(try call.arena.print("[cronAdd] failed to register cron job {s}: {s}", .{ id, reason })));
     };
 }
@@ -426,6 +506,46 @@ fn cronAdd(call: *Call, id: Bytes, expression: Bytes, handler: Value) !void {
 fn cronRemove(call: *Call, id: Bytes) void {
     const plugin = HookState.of(call.engine).plugin orelse return;
     plugin.app.cron().remove(id);
+}
+
+const types_hook = "__jsvmTypes";
+
+fn refreshTypesFile(arena: Allocator, io: std.Io, directory: Bytes) !void {
+    const flate = std.compress.flate;
+    var input: std.Io.Reader = .fixed(@embedFile("jsvm_types"));
+    // Direct mode respects the output limit instead of filling a history window.
+    var stream: flate.Decompress = .init(&input, .gzip, &.{});
+    var prefix: [13]u8 = undefined;
+    var head = std.Io.Writer.fixed(&prefix);
+    try stream.reader.streamExact(&head, prefix.len);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, directory);
+    const path = try std.fs.path.join(arena, &.{ directory, "types.d.ts" });
+    var timestamp: [13]u8 = undefined;
+    const old: Bytes = cwd.readFile(io, path, &timestamp) catch &.{};
+    if (std.mem.eql(u8, old, &prefix)) return;
+    const window = try arena.alloc(u8, flate.max_window_len);
+    defer arena.free(window);
+    const file = try cwd.createFile(io, path, .{
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o644),
+    });
+    defer file.close(io);
+    // Direct mode uses the writer's buffered bytes as deflate history.
+    var output = file.writerStreaming(io, window);
+    try output.interface.writeAll(&prefix);
+    _ = try stream.reader.streamRemaining(&output.interface);
+    try output.interface.flush();
+}
+
+fn refresh(_: ?*anyopaque, event: *events.BootstrapEvent, chain: *events.BootstrapHook.Chain) anyerror!void {
+    try chain.next();
+    const io = event.app.io();
+    const pool = @import("../../tools/worker.zig").io(io);
+    var task = pool.concurrent(refreshTypesFile, .{ event.arena, io, event.app.shared.data_dir }) catch |err| {
+        log.warn("Unable to refresh app types file: {t}", .{err});
+        return;
+    };
+    task.await(pool) catch |err| log.warn("Unable to refresh app types file: {t}", .{err});
 }
 
 /// Loads the hooks and binds them to the app's. It must not move until `deinit`.
@@ -437,6 +557,8 @@ pub const Plugin = struct {
     context: Context,
     pool: pool_module.Pool(HookState),
     routes: @import("http_binds.zig").Routes = .{},
+    /// `$template` of all engines.
+    templates: templates.Shared,
     registrations: std.ArrayList(*Registration) = .empty,
     /// The handlers that run for each request arena, one inside another.
     depths: std.AutoHashMapUnmanaged(usize, Running) = .empty,
@@ -445,18 +567,22 @@ pub const Plugin = struct {
     cron_ids: std.StringHashMapUnmanaged(void) = .empty,
     /// Set while the files load.
     diagnostic: ?*Bytes = null,
+    skip_broken: bool = false,
 
     pub fn init(plugin: *Plugin, gpa: Allocator, app: App, config: Config) !void {
-        plugin.* = .{ .gpa = gpa, .app = app, .arena = .init(gpa), .context = undefined, .pool = undefined, .diagnostic = config.diagnostic };
+        plugin.* = .{ .gpa = gpa, .app = app, .arena = .init(gpa), .context = undefined, .pool = undefined, .templates = try .init(gpa, app.io()), .diagnostic = config.diagnostic };
         errdefer plugin.arena.deinit();
+        errdefer plugin.templates.deinit();
         const arena = plugin.arena.allocator();
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const cwd = try arena.dupe(u8, buffer[0..try std.process.currentPath(app.io(), &buffer)]);
         plugin.context = .{ .app = app, .cwd = cwd, .hooks_dir = try std.fs.path.resolveAlloc(arena, &.{ cwd, config.hooks_dir }), .plugin = plugin };
+        plugin.skip_broken = config.skip_broken;
         plugin.pool = .init(gpa, app.io(), &plugin.context, config.pool);
         errdefer plugin.pool.deinit();
         errdefer plugin.unbind();
         try plugin.load(config.pool.engine);
+        _ = try app.hooks().on_bootstrap.bind(.{ .id = types_hook, .call = refresh });
         try plugin.bind();
         app.shared.idle_scripts.set(app.io(), plugin, freeIdle);
     }
@@ -473,6 +599,7 @@ pub const Plugin = struct {
         plugin.pool.deinit();
         plugin.registrations.deinit(plugin.gpa);
         plugin.depths.deinit(plugin.gpa);
+        plugin.templates.deinit();
         plugin.arena.deinit();
     }
 
@@ -501,6 +628,7 @@ pub const Plugin = struct {
         var state: HookState = undefined;
         try state.init(&plugin.context, engine);
         defer state.deinit(engine);
+        defer engine.leave();
         state.loading = plugin;
         state.base.http.loading = plugin;
         const global = engine.global();
@@ -510,7 +638,13 @@ pub const Plugin = struct {
         for (names.items) |name| {
             const source = try dir.readFileAlloc(io, name, arena, .limited(16 << 20));
             const value = engine.eval(source, try arena.dupeSentinel(u8, name, 0)) catch |err| {
-                if (plugin.diagnostic) |to| to.* = try plugin.gpa.print("failed to execute {s}:\n - {s}\n{s}", .{ name, engine.thrown.message, engine.thrown.stack });
+                const format = "failed to execute {s}:\n - {s}\n{s}";
+                const details = .{ name, engine.thrown.message, engine.thrown.stack };
+                if (plugin.skip_broken and err == error.Script) {
+                    std.debug.print(format ++ "\n", details);
+                    continue;
+                }
+                if (plugin.diagnostic) |to| to.* = try plugin.gpa.print(format, details);
                 return err;
             };
             engine.free(value);
@@ -543,7 +677,10 @@ pub const Plugin = struct {
             inline for (hook_names, 0..) |name, i| {
                 const field = comptime snakeCase(name);
                 if (registration.hook == i) {
-                    if (comptime bindable(field)) {
+                    if (comptime std.mem.eql(u8, field, "on_realtime_message_send")) {
+                        const id = try http_binds.bindRealtimeMessage(plugin, registration.handler, registration.tags);
+                        registration.id = try plugin.arena.allocator().dupe(u8, id);
+                    } else if (comptime bindable(field)) {
                         const id = try @field(hooks, field).bind(.{ .ctx = registration, .tags = registration.tags, .call = Runner(@FieldType(events.Hooks, field)).call });
                         registration.id = try plugin.arena.allocator().dupe(u8, id);
                     } else if (comptime !@hasField(@import("../../apis/request_hooks.zig").Hooks, field)) log.warn("{s} is not available yet, its handler will not run", .{name});
@@ -562,6 +699,8 @@ pub const Plugin = struct {
     }
 
     fn unbind(plugin: *Plugin) void {
+        for (plugin.routes.roots.items) |dir| dir.close(plugin.app.io());
+        plugin.app.hooks().on_bootstrap.unbind(&.{types_hook});
         var ids = plugin.cron_ids.keyIterator();
         while (ids.next()) |id| {
             plugin.app.cron().remove(id.*);
@@ -724,6 +863,7 @@ pub const Plugin = struct {
                 const state = lease.state();
                 var held: Held(Event) = .{ .event = event, .chain = chain, .level = engine.level };
                 defer engine.free(held.object);
+                defer held.lent.deinit(engine);
                 const index = comptime eventIndex(Event);
                 if (comptime has(Event, "record", *Record)) if (registration.reads_record) {
                     const pair = try state.takePair(engine, index);
@@ -783,6 +923,41 @@ fn lessThan(_: void, a: Bytes, b: Bytes) bool {
 }
 
 test {
+    _ = @import("watch.zig");
     _ = @import("jsvm_test.zig");
     _ = @import("migrations_test.zig");
+}
+
+test "refreshTypesFile replaces a short file and preserves a matching timestamp" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try a.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.writeFile(io, .{ .sub_path = "types.d.ts", .data = "old" });
+    try refreshTypesFile(a, io, dir);
+    try std.testing.expect((try tmp.dir.statFile(io, "types.d.ts", .{})).size > 13);
+    var prefix: [13]u8 = undefined;
+    try std.testing.expectEqual(13, (try tmp.dir.readFile(io, "types.d.ts", &prefix)).len);
+    const file = try tmp.dir.openFile(io, "types.d.ts", .{});
+    {
+        defer file.close(io);
+        var input: std.Io.Reader = .fixed(@embedFile("jsvm_types"));
+        const flate = std.compress.flate;
+        var expected: flate.Decompress = .init(&input, .gzip, try a.alloc(u8, flate.max_window_len));
+        var actual = file.reader(io, &.{});
+        var buf: [4096]u8 = undefined;
+        var bytes: [4096]u8 = undefined;
+        while (true) {
+            const n = try expected.reader.readSliceShort(&buf);
+            const count = try actual.interface.readSliceShort(&bytes);
+            try std.testing.expectEqualSlices(u8, buf[0..n], bytes[0..count]);
+            if (n == 0) break;
+        }
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "types.d.ts", .data = &prefix });
+    try refreshTypesFile(a, io, dir);
+    try std.testing.expectEqual(13, (try tmp.dir.statFile(io, "types.d.ts", .{})).size);
 }

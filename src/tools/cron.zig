@@ -248,6 +248,7 @@ pub const Cron = struct {
     jobs: std.ArrayList(*Job) = .empty,
     interval: i64 = 60 * second,
     zone: Zone = .utc,
+    zone_owner: ?std.heap.ArenaAllocator = null,
     /// Guards `ticker`.
     control: std.Io.Mutex = .init,
     ticker: ?std.Io.Future(std.Io.Cancelable!void) = null,
@@ -264,6 +265,7 @@ pub const Cron = struct {
         self.wait();
         self.removeAll();
         self.jobs.deinit(self.gpa);
+        if (self.zone_owner) |owner| owner.deinit();
     }
 
     /// Waits for the jobs that are running. Only for a stopped cron.
@@ -281,8 +283,15 @@ pub const Cron = struct {
     }
 
     pub fn setZone(self: *Cron, zone: Zone) void {
+        self.replaceZone(zone, null);
+    }
+
+    /// Takes ownership of the zone's backing storage, if any.
+    pub fn replaceZone(self: *Cron, zone: Zone, owner: ?std.heap.ArenaAllocator) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
+        if (self.zone_owner) |previous| previous.deinit();
+        self.zone_owner = owner;
         self.zone = zone;
     }
 

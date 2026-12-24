@@ -49,7 +49,7 @@ const Plugins = struct {
         else
             try std.fs.path.resolveAlloc(arena, &.{ app.shared.data_dir, "../pb_hooks" });
         var diagnostic: []const u8 = "";
-        var config: jsvm.Config = .{ .hooks_dir = hooks_dir, .diagnostic = &diagnostic };
+        var config: jsvm.Config = .{ .hooks_dir = hooks_dir, .diagnostic = &diagnostic, .skip_broken = p.hooks_watch };
         // Go's pool of prewarmed runtimes: the engines that are kept.
         config.pool.idle = std.math.cast(u32, @max(p.hooks_pool, 0)) orelse std.math.maxInt(u32);
         // Go has no limit. Here scripts wait for each other only when their engines, which start at half a megabyte,
@@ -61,6 +61,7 @@ const Plugins = struct {
             defer app.shared.gpa.free(diagnostic);
             return p.pb.root.fail("{s}", .{diagnostic});
         };
+        if (p.hooks_watch) p.pb.watch_hooks = hooks_dir;
         try jsvm.http_binds.bindRequestHooks(&p.scripts, &p.pb.requests);
     }
 

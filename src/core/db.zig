@@ -116,6 +116,9 @@ fn run(app: App, arena: Allocator, model: Model, failure: *Failure, state: State
             if (kind == .create) e.model.markAsNotNew();
         }
     };
+    // A dry submission uses the same SQL without running model hooks or
+    // retaining callbacks in a transaction owned by the caller.
+    if (app.without_hooks) return Steps.execute(state, &event);
     const tags = try model.tags(arena);
     events.trigger(&@field(app.hooks(), "on_model_" ++ op), arena, &event, tags, state, Steps.outer) catch |err| {
         if (kind == .create) event.model.markAsNew();

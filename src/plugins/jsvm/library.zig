@@ -1,7 +1,6 @@
 // Partial port of: plugins/jsvm/binds.go (the parts of BindCore, BindDbx, BindSecurity, BindOS and BindFilepath that
 // need Zig: collections and fields as JSON, the query builder, the other $security and Record methods, $os, time
-// zones; missing: os.dirFS, openRoot and openInRoot, Context, Cookie, SubscriptionMessage, RequestInfo, Middleware,
-// toBytes, readerToString, Command)
+// zones; missing: full form validation errors, full os.Root operations, Go context channels and Cobra command execution)
 //! The natives behind js/library.js, and what else `$security`, records and dates have.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -39,8 +38,13 @@ pub fn bind(engine: *Engine) !void {
     const natives = try engine.newObject();
     defer engine.free(natives);
     inline for (.{
+        .{ "drySubmit", drySubmit }, .{ "appleSecret", appleSecret }, .{ "testStorage", testStorage },
+        .{ "testMail", testMail }, .{ "encode", encode }, .{ "read", readValue },
+        .{ "openRoot", @import("net_binds.zig").openRoot }, .{ "dirFile", @import("net_binds.zig").dirFile },
         .{ "field", field },                 .{ "crc32", crc32 },
         .{ "newCollection", newCollection }, .{ "collectionJson", collectionJson },
+        .{ "collectionIndex", collectionIndex }, .{ "collectionBytes", collectionBytes },
+        .{ "collectionRead", collectionRead },
         .{ "collectionKey", collectionKey }, .{ "build", buildExpression },
         .{ "query", runQuery },              .{ "sql", querySql },
         .{ "exists", exists },               .{ "readDir", readDir },
@@ -52,6 +56,7 @@ pub fn bind(engine: *Engine) !void {
         .{ "mkdirAll", mkdirAll },           .{ "rename", rename },
         .{ "remove", remove },               .{ "removeAll", removeAll },
         .{ "run", run },                     .{ "zone", zoneName },
+        .{ "decodeText", decodeText },       .{ "encodeText", encodeText },
     }) |item| try engine.setFunction(natives, item[0], item[1]);
     const function = try engine.compileFunction(script, "library.js");
     defer engine.free(function);
@@ -108,6 +113,41 @@ fn newCollection(call: *Call, data: Value) !Bytes {
     var made: Collection = .{};
     try made.fromJson(call.arena, State.of(call.engine).io, .{ .object = try object(call, data) });
     return collectionText(call.arena, &made);
+}
+
+pub fn inputBytes(call: *Call, value: Value) !Bytes {
+    return @import("http_binds.zig").bytesOf(call.engine, call.arena, value);
+}
+
+fn collectionBytes(call: *Call, value: Value, as_string: bool) !Value {
+    var made: Collection = .{};
+    try made.fromJson(call.arena, State.of(call.engine).io, try call.engine.toJson(call.arena, value));
+    const bytes = try collectionText(call.arena, &made);
+    return if (as_string) call.engine.newString(bytes) else call.engine.newBytes(bytes);
+}
+
+fn collectionRead(call: *Call, value: Value, input: Value) !Bytes {
+    var made: Collection = .{};
+    const runtime = State.of(call.engine).io;
+    try made.fromJson(call.arena, runtime, try call.engine.toJson(call.arena, value));
+    try made.fromJson(call.arena, runtime, try json.parse(call.arena, try inputBytes(call, input), .strict));
+    return collectionText(call.arena, &made);
+}
+
+fn collectionIndex(call: *Call, table: Bytes, indexes: Value, operation: Bytes, name: Bytes, unique: bool, columns: Bytes, condition: Bytes) !Value {
+    var made: Collection = .{ .name = table };
+    try made.indexes.appendSlice(call.arena, try texts(call.arena, try call.engine.toJson(call.arena, indexes)));
+    if (std.mem.eql(u8, operation, "get")) return call.engine.newString(try made.getIndex(call.arena, name));
+    if (std.mem.eql(u8, operation, "add")) {
+        try made.addIndex(call.arena, name, unique, columns, condition);
+    } else try made.removeIndex(call.arena, name);
+    const result = try call.engine.newArray();
+    errdefer call.engine.free(result);
+    for (made.indexes.items, 0..) |item, i| {
+        const index = std.math.cast(u32, i) orelse return error.TooLarge;
+        try call.engine.setIndex(result, index, try call.engine.newString(item));
+    }
+    return result;
 }
 
 fn collectionJson(call: *Call, ref: Value) !Bytes {
@@ -409,6 +449,185 @@ fn encryptText(call: *Call, message: Bytes, key: Bytes) !Bytes {
 
 fn decryptText(call: *Call, encoded: Bytes, key: Bytes) !Bytes {
     return encrypt.decrypt(call.arena, encoded, key);
+}
+
+// BindForms.
+
+const settings_api = @import("../../apis/settings.zig");
+
+fn formApp(call: *Call, value: Value) !App {
+    const state = State.of(call.engine);
+    return (try call.engine.unwrap(state.classes.app, value) orelse return error.InvalidApp).*;
+}
+
+const Dry = struct {
+    engine: *Engine,
+    record: *Record,
+    callback: Value,
+    nested: bool,
+
+    fn run(dry: Dry, app: App) anyerror!void {
+        const db = @import("../../core/db.zig");
+        const state = State.of(dry.engine);
+        const arena = state.arena;
+        const fresh = dry.record.isNew();
+        const clone = try dry.record.clone();
+        if (fresh and clone.id.len == 0) {
+            const suffix = try db.generateDefaultRandomId(app.io());
+            try clone.set("id", .{ .text = try arena.print("_temp_{s}", .{suffix}) });
+        }
+        var failure: @import("../../core/events.zig").Failure = .{};
+        db.saveNoValidate(app, arena, .{ .record = clone }, &failure) catch |err| {
+            const fields = clone.collection.fields.items();
+            const names = try arena.alloc(Bytes, fields.len);
+            for (fields, names) |*item, *name| name.* = item.name();
+            const problem = db.normalizeUniqueError(arena, err, &failure, clone.collection.name, names);
+            state.failure = failure;
+            return bindings.raise(dry.engine, problem, try db.describe(arena, problem, failure), failure.api);
+        };
+        const result = dry.invoke(app, clone);
+        if (!dry.nested) {
+            try result;
+            return error.DryRollback;
+        }
+        if (fresh) {
+            try db.delete(app, arena, .{ .record = clone }, &failure);
+        } else {
+            const original = try dry.record.original();
+            try db.saveNoValidate(app, arena, .{ .record = original }, &failure);
+        }
+        try result;
+    }
+
+    fn invoke(dry: Dry, app: App, clone: *Record) !void {
+        if (dry.callback.isNil()) return;
+        const engine = dry.engine;
+        const class = State.of(engine).classes.app;
+        const tx_object = try engine.wrapAimed(class);
+        defer engine.free(tx_object);
+        var tx = app;
+        Engine.aim(class, tx_object, &tx);
+        defer Engine.aim(class, tx_object, null);
+        const record = try bindings.wrapRecord(engine, clone);
+        defer engine.free(record);
+        const result = try engine.call(dry.callback, .undef, &.{ tx_object, record });
+        defer engine.free(result);
+        try engine.rejection(result);
+    }
+};
+
+fn drySubmit(call: *Call, value: Value, model: Value, callback: Value) !void {
+    var app = try formApp(call, value);
+    app.without_hooks = true;
+    const record = try call.engine.unwrap(State.of(call.engine).classes.record, model) orelse return error.NotARecord;
+    const dry: Dry = .{ .engine = call.engine, .record = record, .callback = callback, .nested = app.tx != null };
+    app.runInTransaction(dry, Dry.run) catch |err| if (err != error.DryRollback) return err;
+}
+
+fn appleSecret(call: *Call, value: Value, client: Bytes, team: Bytes, key: Bytes, pem: Bytes, duration: i64) !Bytes {
+    const app = try formApp(call, value);
+    if (duration < 1 or duration > 15777000) return error.InvalidDuration;
+    return @import("../../tools/auth/apple_secret.zig").create(call.arena, app.io(), .{
+        .client_id = client, .team_id = team, .key_id = key, .private_key = pem,
+        .duration = duration, .now = std.Io.Timestamp.now(app.io(), .real).toSeconds(),
+    });
+}
+
+fn testStorage(call: *Call, value: Value, backups: bool) !void {
+    const app = try formApp(call, value);
+    const settings = app.settings();
+    defer settings.release();
+    const config = if (backups) settings.value.backups.s3 else settings.value.s3;
+    if (!config.enabled) return bindings.raise(call.engine, error.Disabled, "S3 storage filesystem is not enabled", null);
+    try settings_api.probe(app, call.arena, backups);
+}
+
+fn testMail(call: *Call, value: Value, collection: Bytes, email: Bytes, template: Bytes, submit: bool) !void {
+    const app = try formApp(call, value);
+    const snapshot = try app.collections();
+    defer snapshot.release();
+    const auth = snapshot.find(if (collection.len == 0) "_superusers" else collection);
+    if (auth == null or !(auth orelse return error.InvalidCollection).isAuth() or collection.len > 255)
+        return bindings.raise(call.engine, error.InvalidCollection, "collection: Must be a valid auth collection id or name.", null);
+    if (email.len > 255 or !@import("../../tools/validation/is.zig").emailFormat(email))
+        return bindings.raise(call.engine, error.InvalidEmail, "email: must be a valid email address.", null);
+    if (submit) try settings_api.send(app, call.arena, auth orelse return error.InvalidCollection, .{
+        .collection = collection, .email = email, .template = template,
+    });
+}
+
+fn readValue(call: *Call, value: Value, max: i64) !Value {
+    if (try @import("net_binds.zig").readValue(call, value, max)) |bytes| return call.engine.newArrayBuffer(bytes);
+    if (try call.engine.unwrap(State.of(call.engine).classes.json, value)) |raw| return call.engine.newArrayBuffer(raw.text);
+    return .undef;
+}
+
+fn encode(call: *Call, text: Bytes) !Value {
+    return call.engine.newArrayBuffer(text);
+}
+
+// Buffer.
+
+const Encoding = enum { utf8, hex, base64, base64url };
+
+/// The bytes of a text in an encoding, in an ArrayBuffer. As Node, hex ends at the first pair that is none, and
+/// base64 takes both alphabets, skips what is not of them and ends at "=".
+fn decodeText(call: *Call, text: Bytes, encoding: Bytes) !Value {
+    const kind = std.meta.stringToEnum(Encoding, encoding) orelse return error.UnknownEncoding;
+    if (kind == .utf8) return call.engine.newArrayBuffer(text);
+    // Both give fewer bytes than the text has.
+    const out = try call.arena.alloc(u8, text.len);
+    var length: usize = 0;
+    if (kind == .hex) {
+        var i: usize = 0;
+        while (i + 1 < text.len) : (i += 2) {
+            const high = std.fmt.charToDigit(text[i], 16) catch break;
+            const low = std.fmt.charToDigit(text[i + 1], 16) catch break;
+            out[length] = high << 4 | low;
+            length += 1;
+        }
+    } else {
+        var bits: u32 = 0;
+        var count: u5 = 0;
+        for (text) |char| {
+            const digit: u32 = switch (char) {
+                'A'...'Z' => char - 'A',
+                'a'...'z' => char - 'a' + 26,
+                '0'...'9' => char - '0' + 52,
+                '+', '-' => 62,
+                '/', '_' => 63,
+                '=' => break,
+                else => continue,
+            };
+            bits = (bits << 6 | digit) & 0xffffff;
+            count += 6;
+            if (count >= 8) {
+                count -= 8;
+                out[length] = @truncate(bits >> count);
+                length += 1;
+            }
+        }
+    }
+    return call.engine.newArrayBuffer(out[0..length]);
+}
+
+/// The text of the bytes of a view or buffer.
+fn encodeText(call: *Call, value: Value, encoding: Bytes) !Value {
+    const kind = std.meta.stringToEnum(Encoding, encoding) orelse return error.UnknownEncoding;
+    const bytes = try @import("http_binds.zig").bytesOf(call.engine, call.arena, value);
+    switch (kind) {
+        .utf8 => return call.engine.newString(bytes),
+        .hex => {
+            const out = try call.arena.alloc(u8, try std.math.mul(usize, bytes.len, 2));
+            for (bytes, 0..) |byte, i| out[2 * i ..][0..2].* = std.fmt.hex(byte);
+            return call.engine.newString(out);
+        },
+        .base64, .base64url => {
+            const encoder = if (kind == .base64) std.base64.standard.Encoder else std.base64.url_safe_no_pad.Encoder;
+            const out = try call.arena.alloc(u8, encoder.calcSize(bytes.len));
+            return call.engine.newString(encoder.encode(out, bytes));
+        },
+    }
 }
 
 // $os. Paths are relative to the working directory.

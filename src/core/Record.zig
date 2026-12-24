@@ -203,12 +203,24 @@ pub fn get(r: *const Record, key: Bytes) Value {
 }
 
 /// GetUnsavedFiles: the new files of a file field, as items that are all files.
-pub fn unsavedFiles(r: *const Record, name: Bytes) ![]const FileItem {
+pub fn unsavedFiles(r: *const Record, key: Bytes) ![]const FileItem {
+    const suffix = ":unsaved";
+    const name = if (std.mem.endsWith(u8, key, suffix)) key[0 .. key.len - suffix.len] else key;
     var result: std.ArrayList(FileItem) = .empty;
     for (try r.getRaw(name).fileItems(r.arena)) |item| {
         if (item == .file) try result.append(r.arena, item);
     }
     return result.items;
+}
+
+pub fn findFileFieldByFile(r: *const Record, filename: Bytes) !?*const Field {
+    for (r.collection.fields.items()) |*field| {
+        if (field.* != .file) continue;
+        for (try r.getStringSlice(field.name())) |name| {
+            if (std.mem.eql(u8, filename, name)) return field;
+        }
+    }
+    return null;
 }
 
 pub fn getBool(r: *const Record, key: Bytes) bool {

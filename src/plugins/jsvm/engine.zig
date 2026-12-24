@@ -131,10 +131,17 @@ const Cell = struct {
     target: ?*anyopaque,
     /// Not in `cells` and never cut off.
     permanent: bool = false,
+    cleanup: ?*const fn (*anyopaque) void = null,
     /// The handler that made it: 0 for the outer one of a lease.
     level: u32 = 0,
     previous: ?*Cell = null,
     next: ?*Cell = null,
+
+    fn release(cell: *Cell) void {
+        if (cell.cleanup) |cleanup| {
+            if (cell.target) |target| cleanup(target);
+        }
+    }
 };
 
 /// What a script threw, from the last call that failed. Good until the next failure or `leave`.
@@ -272,6 +279,7 @@ pub fn unnest(engine: *Engine) void {
         if (cell.level < engine.level) break;
         engine.cells = cell.next;
         if (cell.next) |next| next.previous = null;
+        cell.release();
         cell.* = .{ .engine = engine, .target = null };
     }
     engine.level -= 1;
@@ -283,14 +291,19 @@ fn fail(engine: *Engine, err: anyerror) void {
     engine.broken = true;
 }
 
-/// The end of a lease: the wrappers lose their targets and what was thrown is forgotten.
-pub fn leave(engine: *Engine) void {
+fn releaseCells(engine: *Engine) void {
     var next = engine.cells;
     while (next) |cell| {
         next = cell.next;
+        cell.release();
         cell.* = .{ .engine = engine, .target = null };
     }
     engine.cells = null;
+}
+
+/// Release wrappers before their arena ends, including any created by pending jobs.
+pub fn leave(engine: *Engine) void {
+    engine.releaseCells();
     // A failed call can leave reactions of promises behind; they must not run in the next lease.
     engine.forgetThrown();
     while (true) {
@@ -299,6 +312,7 @@ pub fn leave(engine: *Engine) void {
         if (status == 0) break;
         if (status < 0) engine.clearException();
     }
+    engine.releaseCells();
     engine.interrupt = null;
     engine.was_interrupted = false;
     engine.allocator_failed = false;
@@ -559,6 +573,11 @@ pub fn newArrayBuffer(engine: *Engine, bytes: []const u8) anyerror!Value {
     return engine.checked(c.JS_NewArrayBufferCopy(engine.context, bytes.ptr, bytes.len));
 }
 
+/// Go's []byte as a script gets it, in one copy.
+pub fn newBytes(engine: *Engine, bytes: []const u8) anyerror!Value {
+    return engine.checked(c.JS_NewUint8ArrayCopy(engine.context, bytes.ptr, bytes.len));
+}
+
 /// The bytes of an ArrayBuffer, lent; null for any other value.
 pub fn arrayBuffer(engine: *Engine, value: Value) ?[]const u8 {
     if (!c.JS_IsArrayBuffer(value.raw)) return null;
@@ -773,6 +792,27 @@ pub fn rejection(engine: *Engine, value: Value) anyerror!void {
 const max_depth = 200;
 
 /// A value as Go sees an exported one: objects with `toJSON` by it, dates as RFC 3339 text, functions left out.
+/// Own enumerable string keys, copied into the caller's arena.
+pub fn ownKeys(engine: *Engine, arena: Allocator, value: Value) anyerror![]const Bytes {
+    if (!value.isObject()) return error.ExpectedObject;
+    var table: [*c]c.JSPropertyEnum = null;
+    var count: u32 = 0;
+    try engine.check(c.JS_GetOwnPropertyNames(engine.context, &table, &count, value.raw, c.JS_GPN_STRING_MASK | c.JS_GPN_ENUM_ONLY));
+    defer c.JS_FreePropertyEnum(engine.context, table, count);
+    const keys = try arena.alloc(Bytes, count);
+    for (keys, 0..) |*key, i| {
+        var len: usize = 0;
+        const name = c.JS_AtomToCStringLen(engine.context, &len, table[i].atom) orelse return engine.takeException();
+        defer c.JS_FreeCString(engine.context, name);
+        key.* = try arena.dupe(u8, name[0..len]);
+    }
+    return keys;
+}
+
+pub fn defineField(engine: *Engine, object: Value, key: Bytes, value: Value) anyerror!void {
+    try engine.define(object, key, value, c.JS_PROP_C_W_E);
+}
+
 pub fn toJson(engine: *Engine, arena: Allocator, value: Value) anyerror!json.Value {
     return engine.toJsonAt(arena, value, 0);
 }
@@ -805,6 +845,11 @@ fn toJsonAt(engine: *Engine, arena: Allocator, value: Value, depth: u32) anyerro
         defer engine.free(plain);
         return engine.toJsonAt(arena, plain, depth + 1);
     }
+    return .{ .object = try engine.fieldsJson(arena, value, depth) };
+}
+
+/// The enumerable fields of an object, without asking its own `toJSON`.
+pub fn fieldsJson(engine: *Engine, arena: Allocator, value: Value, depth: u32) anyerror!json.Object {
     var table: [*c]c.JSPropertyEnum = null;
     var count: u32 = 0;
     try engine.check(c.JS_GetOwnPropertyNames(engine.context, &table, &count, value.raw, c.JS_GPN_STRING_MASK | c.JS_GPN_ENUM_ONLY));
@@ -819,7 +864,7 @@ fn toJsonAt(engine: *Engine, arena: Allocator, value: Value, depth: u32) anyerro
         defer c.JS_FreeCString(engine.context, name);
         try result.put(arena, try arena.dupe(u8, name[0..len]), try engine.toJsonAt(arena, item, depth + 1));
     }
-    return .{ .object = result };
+    return result;
 }
 
 /// Writes `value` as `toJson` and `json.Value.write` would, but without the tree between them. `special` writes the
@@ -964,6 +1009,23 @@ pub fn wrap(engine: *Engine, class: anytype, target: *@TypeOf(class).Target) any
     return object;
 }
 
+/// The loader defers engine.leave before its arena ends. Handler runners
+/// defer lease.release (engine.leave), or unnest for nested calls, before
+/// returning to the event arena owner. Those defers also run on exceptions.
+/// Each detaches the cell after release, so later finalization is harmless.
+pub fn wrapResource(engine: *Engine, class: anytype, target: *@TypeOf(class).Target) !Value {
+    const T = @TypeOf(class).Target;
+    const Cleanup = struct {
+        fn run(ptr: *anyopaque) void {
+            const resource: *T = @ptrCast(@alignCast(ptr)); // wrap stored this class's target
+            resource.release();
+        }
+    };
+    const value = try engine.wrap(class, target);
+    if (engine.cells) |cell| cell.cleanup = Cleanup.run;
+    return value;
+}
+
 /// An object of `class` without a target: while it lives the engine keeps the layout of the class's objects, which it
 /// otherwise builds again whenever there was none for a moment.
 pub fn sample(engine: *Engine, class: anytype) anyerror!Value {
@@ -1034,6 +1096,7 @@ fn finalize(_: ?*c.JSRuntime, value: c.JSValue) callconv(.c) void {
     const cell = cellOf(c.JS_GetAnyOpaque(value, &id)) orelse return;
     const engine = cell.engine;
     if (cell.target != null and !cell.permanent) engine.unlink(cell);
+    cell.release();
     if (engine.spare_count == max_spare) return engine.gpa.destroy(cell);
     cell.next = engine.spare;
     engine.spare = cell;

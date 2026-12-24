@@ -37,6 +37,11 @@ pub fn release(self: *Renderer) void {
 
 /// Renders with `data` as the dot. The result and the message of `diag` live in `arena`.
 pub fn render(self: *const Renderer, arena: Allocator, data: Template.Value, diag: *Template.Diagnostic) Error!Bytes {
+    return self.renderWith(arena, data, null, diag);
+}
+
+/// `render` with `funcs`, if not null, in place of the functions of the set: the same names, for this call only.
+pub fn renderWith(self: *const Renderer, arena: Allocator, data: Template.Value, funcs: ?*const Template.Funcs, diag: *Template.Diagnostic) Error!Bytes {
     if (self.parse_error) |message| {
         // A copy: the renderer may be released before the message is read.
         diag.message = try arena.dupe(u8, message);
@@ -52,7 +57,7 @@ pub fn render(self: *const Renderer, arena: Allocator, data: Template.Value, dia
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     // The writer only fails when it has no memory left.
-    template.execute(arena, &out.writer, self.name, data, diag) catch |err| return switch (err) {
+    template.executeWith(arena, &out.writer, self.name, data, funcs orelse &template.funcs, diag) catch |err| return switch (err) {
         error.WriteFailed => error.OutOfMemory,
         else => err,
     };

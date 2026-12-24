@@ -435,7 +435,7 @@ pub const Settings = struct {
 };
 
 /// The names that `options.jsonName` does not give.
-fn jsonName(comptime name: Bytes) Bytes {
+pub fn jsonName(comptime name: Bytes) Bytes {
     const renamed = [_][2]Bytes{
         .{ "superuser_ips", "superuserIPs" }, .{ "app_url", "appURL" },          .{ "log_ip", "logIP" },
         .{ "use_leftmost_ip", "useLeftmostIP" }, .{ "excluded_ips", "excludedIPs" },

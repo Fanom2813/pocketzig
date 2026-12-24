@@ -801,7 +801,7 @@ pub const Client = struct {
         const headers = try arena.alloc(Header, request.headers.len);
         for (headers, request.headers) |*h, from| h.* = .{ .name = from.name, .value = from.value };
         const r = try c.send(arena, .{
-            .method = @tagName(request.method),
+            .method = request.extension_method orelse @tagName(request.method),
             .url = request.url,
             .headers = headers,
             .body = if (request.body) |reader| .{ .stream = .{ .reader = reader, .length = request.content_length } } else .none,

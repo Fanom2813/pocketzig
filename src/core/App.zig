@@ -1,4 +1,4 @@
-// Partial port of: core/base.go (missing: the hooks outside core/events.zig, mailer, filesystem, store,
+// Partial port of: core/base.go (missing: the hooks outside core/events.zig, mailer, filesystem,
 // the other options of the config; they come with their features)
 // Ported from: core/db_tx.go
 //! The app: a handle that is passed by value. In a transaction it is another handle on the same `Shared`,
@@ -27,6 +27,36 @@ const Marks = @import("Marks.zig");
 
 const App = @This();
 
+pub const Store = @import("../tools/store.zig").Store(*Entry);
+
+/// A reader may still hold the value after another request replaces its key.
+pub const Entry = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    arena: std.heap.ArenaAllocator,
+    value: @import("../tools/json.zig").Value = .null,
+
+    pub fn init(gpa: Allocator) !*Entry {
+        const entry = try gpa.create(Entry);
+        entry.* = .{ .arena = .init(gpa) };
+        return entry;
+    }
+
+    pub fn retain(entry: *Entry) void {
+        _ = entry.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(entry: *Entry) void {
+        if (entry.refs.fetchSub(1, .acq_rel) != 1) return;
+        const gpa = entry.arena.child_allocator;
+        entry.arena.deinit();
+        gpa.destroy(entry);
+    }
+};
+
+pub fn store(app: App) *Store {
+    return &app.shared.store;
+}
+
 /// What lives as long as the server.
 pub const Shared = struct {
     gpa: Allocator,
@@ -50,8 +80,12 @@ pub const Shared = struct {
     thumbs: ThumbQueue = .{},
     /// The jobs of the app; started by `bootstrap.serve`.
     cron: Cron,
+    store: Store,
+    encryption_env: Bytes = "",
     /// Replaces the process with a fresh one, after a restore. Filled in by the program.
     restart: ?Restart = null,
+    /// Borrowed while bootstrapped. Jobs stop before the writer is freed.
+    logger: ?*@import("log_printer.zig").LogWriter = null,
     /// Set while a backup is made or restored.
     active_backup: std.atomic.Value(bool) = .init(false),
     /// What the running backup needs to hear from the filesystem.
@@ -98,6 +132,9 @@ pub const IdleWork = struct {
 pub const Restart = *const fn (io: Io) anyerror!void;
 
 shared: *Shared,
+isolated_hooks: ?*Hooks = null,
+/// Go's UnsafeWithoutHooks, scoped to the app copy used by RecordUpsert.drySubmit.
+without_hooks: bool = false,
 tx: ?*Pool.Transaction = null,
 aux_tx: ?*Pool.Transaction = null,
 /// The innermost open transaction, which the after hooks wait for, and the app around it.
@@ -143,10 +180,11 @@ pub fn open(gpa: Allocator, io_: Io, data_dir: Bytes, options: Pool.Options) !Ap
     errdefer aux.deinit();
     var cache = try settings_model.Cache.init(gpa);
     errdefer cache.deinit();
-    shared.* = .{ .gpa = gpa, .io = io_, .data_dir = dir, .data = data, .aux = aux, .hooks = undefined, .settings = cache, .cron = .init(gpa, io_), .subscriptions = .init(gpa, io_) };
+    shared.* = .{ .gpa = gpa, .io = io_, .data_dir = dir, .data = data, .aux = aux, .hooks = undefined, .settings = cache, .cron = .init(gpa, io_), .store = .init(gpa, io_), .subscriptions = .init(gpa, io_) };
     try shared.hooks.init(gpa, io_);
     errdefer shared.hooks.deinit();
     // The binds below add jobs.
+    errdefer shared.store.deinit();
     errdefer shared.cron.deinit();
     try backup_create.bind(shared);
     // As in PocketBase, every app has its jobs and system hooks, started or not.
@@ -167,6 +205,7 @@ pub fn close(app: App) void {
     const gpa = shared.gpa;
     shared.notify.stop(shared.io);
     // Waits for the running jobs, which use everything below.
+    shared.store.deinit();
     shared.cron.deinit();
     shared.hooks.deinit();
     // The auth states of the clients hold snapshots of the collections.
@@ -182,7 +221,16 @@ pub fn close(app: App) void {
 }
 
 pub fn hooks(app: App) *Hooks {
-    return &app.shared.hooks;
+    return app.isolated_hooks orelse &app.shared.hooks;
+}
+
+/// Like Go's initHooks, without model proxies or application handlers.
+pub fn unsafeWithoutHooks(app: App, arena: Allocator) !App {
+    var copy = app;
+    const empty = try arena.create(Hooks);
+    inline for (@typeInfo(Hooks).@"struct".field_names) |name| @field(empty, name) = .init(arena, app.io());
+    copy.isolated_hooks = empty;
+    return copy;
 }
 
 pub fn cron(app: App) *Cron {

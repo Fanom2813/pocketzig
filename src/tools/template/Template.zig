@@ -13,6 +13,7 @@ const Bytes = []const u8;
 
 pub const Value = value.Value;
 pub const Function = exec.Function;
+pub const Funcs = exec.Funcs;
 pub const Diagnostic = parser.Diagnostic;
 pub const Mode = enum { text, html };
 pub const Error = exec.Error || error{TemplateParse};
@@ -87,6 +88,11 @@ fn undefinedTemplate(self: *Template, name: Bytes, diag: *Diagnostic) Error {
 /// Runs a prepared template with `data` as the dot. Safe to call from several tasks at once.
 /// `arena` takes everything computed on the way, the message of `diag` too.
 pub fn execute(self: *const Template, arena: Allocator, writer: *std.Io.Writer, name: Bytes, data: Value, diag: *Diagnostic) Error!void {
+    return self.executeWith(arena, writer, name, data, &self.funcs, diag);
+}
+
+/// `execute` calling the functions of `funcs`, which has the names that the set was parsed with.
+pub fn executeWith(self: *const Template, arena: Allocator, writer: *std.Io.Writer, name: Bytes, data: Value, funcs: *const Funcs, diag: *Diagnostic) Error!void {
     const tree = self.trees.get(name) orelse {
         diag.message = try std.fmt.allocPrint(arena, "template: no template \"{s}\"", .{name});
         return error.TemplateExec;
@@ -96,7 +102,7 @@ pub fn execute(self: *const Template, arena: Allocator, writer: *std.Io.Writer, 
         diag.message = try arena.dupe(u8, self.escaped.failed.get(name) orelse "html/template: the template was not prepared");
         return error.TemplateExec;
     }
-    try exec.execute(arena, writer, &self.trees, &self.funcs, tree, data, self.strict, diag);
+    try exec.execute(arena, writer, &self.trees, funcs, tree, data, self.strict, diag);
 }
 
 /// `depth` lists nested in one another around `inside`.

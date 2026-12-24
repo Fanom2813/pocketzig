@@ -22,6 +22,8 @@ source: Source,
 
 pub const Source = union(enum) {
     bytes: Bytes,
+    /// The request owns the temporary file, including any in-memory prefix.
+    multipart: @import("../router/multipart.zig").File,
     /// A local file, relative to the working directory or absolute.
     path: Bytes,
     /// An object of S3. `arena` is the one of the file and takes what the requests need.
@@ -76,15 +78,38 @@ fn baseName(path: Bytes) Bytes {
     return trimmed[if (std.mem.findScalarLast(u8, trimmed, '/')) |i| i + 1 else 0..];
 }
 
+const Upload = struct {
+    part: @import("../router/multipart.zig").File,
+    io: std.Io,
+    offset: usize = 0,
+    interface: std.Io.Reader,
+
+    fn stream(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        // Only the embedded interface below uses this callback.
+        const upload: *Upload = @alignCast(@fieldParentPtr("interface", reader));
+        if (upload.offset >= upload.part.size) return error.EndOfStream;
+        var buffer: [8192]u8 = undefined;
+        const bytes = limit.slice(&buffer);
+        if (bytes.len == 0) return 0;
+        const n = upload.part.readAt(upload.io, upload.offset, bytes) catch return error.ReadFailed;
+        if (n == 0) return error.ReadFailed;
+        const written = try writer.write(buffer[0..n]);
+        upload.offset += written;
+        return written;
+    }
+};
+
 /// An open content. It must stay where it is while its reader is used.
 pub const Content = union(enum) {
     bytes: std.Io.Reader,
+    multipart: Upload,
     file: std.Io.File.Reader,
     stored: Stored,
 
     pub fn reader(content: *Content) *std.Io.Reader {
         return switch (content.*) {
             .bytes => |*r| r,
+            .multipart => |*upload| &upload.interface,
             .file => |*r| &r.interface,
             .stored => |*source| &source.interface,
         };
@@ -92,7 +117,7 @@ pub const Content = union(enum) {
 
     pub fn close(content: *Content, io: std.Io) void {
         switch (content.*) {
-            .bytes => {},
+            .bytes, .multipart => {},
             .file => |r| r.file.close(io),
             .stored => |*source| source.close(),
         }
@@ -103,6 +128,10 @@ pub const Content = union(enum) {
 pub fn open(file: *const File, io: std.Io, buffer: []u8) !Content {
     return switch (file.source) {
         .bytes => |bytes| .{ .bytes = .fixed(bytes) },
+        .multipart => |part| .{ .multipart = .{
+            .part = part, .io = io,
+            .interface = .{ .vtable = &.{ .stream = Upload.stream }, .buffer = buffer, .seek = 0, .end = 0 },
+        } },
         .path => |path| .{ .file = (try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false })).reader(io, buffer) },
         .stored => |s| .{ .stored = .init(s.client, s.arena, s.key, s.size, buffer) },
     };
@@ -112,6 +141,11 @@ pub fn open(file: *const File, io: std.Io, buffer: []u8) !Content {
 pub fn detect(io: std.Io, source: Source) !mimetype.Found {
     switch (source) {
         .bytes => |bytes| return mimetype.detect(bytes),
+        .multipart => |part| {
+            var head: [mimetype.read_limit]u8 = undefined;
+            const n = try part.readAt(io, 0, &head);
+            return mimetype.detect(head[0..n]);
+        },
         .path => |path| {
             var file = try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
             defer file.close(io);

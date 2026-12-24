@@ -40,7 +40,7 @@ const console_script =
     \\        const time = [d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(":")
     \\        print(isError, date + " " + time + " " + text + (text.endsWith("\n") ? "" : "\n"))
     \\    }
-    \\    return { log: line(false), error: line(true), warn: line(true), info: line(false), debug: line(false) }
+    \\    return { console: { log: line(false), error: line(true), warn: line(true), info: line(false), debug: line(false) }, format }
     \\}
 ;
 
@@ -51,6 +51,11 @@ pub const Modules = struct {
     loaded: std.StringArrayHashMapUnmanaged(Value) = .empty,
     /// `(dir) => require`, for the files of a directory.
     factory: Value = .undef,
+    /// The modules `console` and `util.format`, for `require`.
+    console: Value = .undef,
+    format: Value = .undef,
+    /// `process.env`, made when a script first reads it.
+    env: Value = .undef,
 
     pub fn deinit(modules: *Modules, engine: *Engine) void {
         for (modules.loaded.keys(), modules.loaded.values()) |path, module| {
@@ -59,9 +64,12 @@ pub const Modules = struct {
         }
         modules.loaded.deinit(engine.gpa);
         engine.free(modules.factory);
+        engine.free(modules.console);
+        engine.free(modules.format);
+        engine.free(modules.env);
     }
 
-    /// The globals `require`, for paths relative to `cwd` as in PocketBase, `console` and `__hooks`.
+    /// The globals `require`, for paths relative to `cwd` as in PocketBase, `console`, `process` and `__hooks`.
     pub fn bind(modules: *Modules, engine: *Engine, comptime Owner: type, cwd: Bytes, hooks_dir: Bytes) !void {
         const F = Functions(Owner);
         const global = engine.global();
@@ -74,7 +82,63 @@ pub const Modules = struct {
         try engine.setFunction(global, "__pbPrint", F.print);
         const make_console = try engine.compileFunction(console_script, "console.js");
         defer engine.free(make_console);
-        try engine.set(global, "console", try engine.call(make_console, .undef, &.{}));
+        const made = try engine.call(make_console, .undef, &.{});
+        defer engine.free(made);
+        modules.console = try engine.get(made, "console");
+        modules.format = try engine.get(made, "format");
+        try engine.set(global, "console", engine.dup(modules.console));
+        const process = try engine.defineClass(Modules, "process");
+        try engine.property(process, "env", environment, null);
+        try engine.set(global, "process", try engine.wrapPermanent(process, modules));
+    }
+
+    /// The environment of the program as it is when a script of this engine first asks.
+    fn environment(modules: *Modules, call: *Call) !Value {
+        const engine = call.engine;
+        if (modules.env.isUndefined()) {
+            const env = try engine.newObject();
+            errdefer engine.free(env);
+            // The environment of the process is only reachable through libc here.
+            var i: usize = 0;
+            while (std.c.environ[i]) |entry| : (i += 1) {
+                const line = std.mem.span(entry);
+                const equals = std.mem.findScalar(u8, line, '=') orelse continue;
+                try engine.defineField(env, line[0..equals], try engine.newString(line[equals + 1 ..]));
+            }
+            modules.env = env;
+        }
+        return engine.dup(modules.env);
+    }
+
+    /// The exports of a module of Node that is built in, or null if `id` names none.
+    fn builtinModule(modules: *Modules, engine: *Engine, id: Bytes) !?Value {
+        const name = if (std.mem.startsWith(u8, id, "node:")) id["node:".len..] else id;
+        const Name = enum { buffer, console, process, util };
+        const found = std.meta.stringToEnum(Name, name) orelse return null;
+        // Under the name, which no path of a file is.
+        if (modules.loaded.get(name)) |module| return try engine.get(module, "exports");
+        const global = engine.global();
+        defer engine.free(global);
+        const exports = switch (found) {
+            .console => engine.dup(modules.console),
+            .process => try engine.get(global, "process"),
+            .buffer, .util => try engine.newObject(),
+        };
+        {
+            errdefer engine.free(exports);
+            switch (found) {
+                .buffer => try engine.set(exports, "Buffer", try engine.get(global, "Buffer")),
+                .util => try engine.set(exports, "format", engine.dup(modules.format)),
+                .console, .process => {},
+            }
+        }
+        const module = try engine.newObject();
+        errdefer engine.free(module);
+        try engine.set(module, "exports", exports);
+        const key = try engine.gpa.dupe(u8, name);
+        errdefer engine.gpa.free(key);
+        try modules.loaded.put(engine.gpa, key, module);
+        return try engine.get(module, "exports");
     }
 
     fn requireFor(modules: *Modules, engine: *Engine, dir: Bytes) !Value {
@@ -178,6 +242,7 @@ fn Functions(comptime Owner: type) type {
         fn require(call: *Call, dir: Bytes, id: Bytes) !Value {
             const engine = call.engine;
             const modules = Owner.modulesOf(engine);
+            if (try modules.builtinModule(engine, id)) |exports| return exports;
             return try modules.resolve(engine, call.arena, dir, id) orelse {
                 const message = try call.arena.print("Invalid module: {s}", .{id});
                 return engine.throw(try engine.newString(message));

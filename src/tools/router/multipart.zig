@@ -38,6 +38,7 @@ pub const File = struct {
     name: S,
     original_name: S = "",
     mime: S,
+    header_start: usize = 0,
     memory: S = "",
     disk: ?Io.File = null,
     size: usize = 0,
@@ -216,6 +217,7 @@ pub fn read(e: *Event, reader: *Io.Reader, mime: S, fields: *Event.Pairs) Error!
     var text_memory: usize = 10 << 20;
     for (0..1000) |_| {
         var part: Part = .{ .file = .{ .key = "", .name = "", .mime = "" } };
+        part.file.header_start = e.envelope.items.len;
         errdefer if (e.temp) |t| part.file.close(t);
         while (true) {
             const line = try in.line();

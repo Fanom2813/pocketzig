@@ -208,6 +208,13 @@ test "TestBindHTTPSend" {
                 \\    }
                 \\    return result;
                 \\}
+                \\for (const method of ["PROPFIND", "M-SEARCH", "X+1", ""]) {
+                \\    const result = $http.send({ method, url: testURL })
+                \\    if (result.json.method !== (method || "GET")) throw new Error("method " + method)
+                \\}
+                \\let invalid = false
+                \\try { $http.send({ method: "BAD VERB", url: testURL }) } catch (_) { invalid = true }
+                \\if (!invalid) throw new Error("invalid method")
                 \\let testTimeout;
                 \\try { $http.send({ url: testURL + "?testTimeout=3", timeout: 1 }) } catch (err) { testTimeout = err }
                 \\if (!testTimeout) throw new Error("Expected timeout error");
@@ -259,6 +266,9 @@ test "TestBindFilesystem" {
             const arena = f.t.arena.allocator();
             try f.setText("baseURL", try server.url(arena));
             try f.setText("tmpDir", try arena.print(".zig-cache/tmp/{s}/fs", .{f.t.tmp.sub_path}));
+            const global = f.engine.global();
+            defer f.engine.free(global);
+            try f.engine.set(global, "rawBytes", try bindings.fromStored(f.engine, arena, .{ .json = "\x01\x02\x03" }));
             try f.setText("testFile", try arena.print(".zig-cache/tmp/{s}/data.db", .{f.t.tmp.sub_path}));
             try f.run(
                 \\const check = (file, name, label) => {
@@ -267,6 +277,8 @@ test "TestBindFilesystem" {
                 \\const s3 = $filesystem.s3("bucketName", "region", "endpoint", "accessKey", "secretKey", true)
                 \\if (typeof s3.getReuploadableFile !== "function") throw new Error("[s3] expected a filesystem")
                 \\s3.close()
+                \\const raw = toBytes(rawBytes)
+                \\if (!Array.isArray(raw) || raw.join() !== "1,2,3") throw new Error("JSONRaw")
                 \\const local = $filesystem.local(tmpDir)
                 \\check($filesystem.fileFromPath(testFile), "data.db", "fileFromPath")
                 \\check($filesystem.fileFromBytes([1, 2, 3], "test"), "test", "fileFromBytes")
@@ -281,6 +293,14 @@ test "TestBindFilesystem" {
                 \\local.upload(new Uint8Array([1]), "x/b")
                 \\if (!local.exists("x/" + file.name)) throw new Error("not uploaded")
                 \\check(local.getReuploadableFile("x/" + file.name, false), "a.txt", "getReuploadableFile")
+                \\const reader = local.getReader("x/" + file.name)
+                \\if (readerToString(reader) !== "ab") throw new Error("getReader")
+                \\const other = $filesystem.local(tmpDir)
+                \\const kept = other.getReader("x/" + file.name)
+                \\other.close()
+                \\if (readerToString(kept) !== "ab") throw new Error("reader lost after storage close")
+                \\kept.close()
+                \\reader.close()
                 \\if (local.list("x/").length !== 2) throw new Error("list")
                 \\local.deletePrefix("x/")
                 \\local.close()
@@ -317,6 +337,8 @@ test "TestBindMails" {
             try f.run(
                 \\const record = $app.findAuthRecordByEmail("users", "test@example.com")
                 \\const expect = (part) => { if (!lastHtml.includes(part)) throw new Error("Expected " + part + " in " + lastHtml) }
+                \\$app.newMailClient().send(new MailerMessage({html: "direct message", to: [{address:"test@example.com"}]}))
+                \\expect("direct message")
                 \\$mails.sendRecordPasswordReset($app, record); expect("/_/#/auth/confirm-password-reset/")
                 \\$mails.sendRecordVerification($app, record); expect("/_/#/auth/confirm-verification/")
                 \\$mails.sendRecordChangeEmail($app, record, "new@example.com"); expect("/_/#/auth/confirm-email-change/")

@@ -1,6 +1,7 @@
-// Partial port of: plugins/jsvm/binds_test.go (of BindCore: Sleep, ToString, Record, Unmarshal, Collection,
+// Partial port of: plugins/jsvm/binds_test.go (of BindCore: Sleep, ToString, ToBytes, ReaderToString,
+// Context, TimeoutContext, Cookie, SubscriptionMessage, Command, RequestInfo, Middleware, Record, Unmarshal, Collection,
 // FieldsList, Field, NamedFields, Timezone, DateTime, ValidationError; TestBindDbx, the security tests,
-// TestBindApisErrors, the DynamicModel and ArrayOf tests, TestBindFilepathCount, TestBindOSCount, TestHooksBinds)
+// TestBindCoreCount, TestBindCoreMailerMessage, TestBindForms, TestCronBindsCount, TestBindApisErrors, the DynamicModel and ArrayOf tests, TestBindFilepathCount, TestBindOSCount, TestHooksBinds)
 // Partial port of: plugins/jsvm/mapper_test.go (no mapper: the names of the methods are written out in bindings.zig)
 const std = @import("std");
 const zio = @import("zio");
@@ -343,6 +344,8 @@ fn runScript(comptime body: Bytes) !void {
         "const throws = (name, fn) => { try { fn() } catch (err) { return String(err) } throw new Error(name + \": did not throw\") }\n" ++
         "try {\n" ++ body ++ "\n} catch (err) { throw new Error(\"SCRIPT \" + err + \" \" + err.stack) }\ne.next()\n}, \"demo2\")" }});
     defer f.deinit();
+    // As the program does at its start.
+    try @import("../../core/settings_query.zig").reload(f.t.app, f.t.arena.allocator());
     var failure: events.Failure = .{};
     f.save("demo2", "title", "changed", &failure) catch |err| {
         std.debug.print("{s}\n", .{failure.message});
@@ -786,4 +789,315 @@ test "a kept or changed event object is not used for the next handler" {
         try enrichAll(&f, &.{record});
         try testing.expectEqualStrings(text, try record.getString("title"));
     }
+}
+
+test "TestBindCoreContext, TimeoutContext, Cookie, SubscriptionMessage, Command, RequestInfo, Middleware" {
+    try runScript(
+        \\const sub = new Context(new Context(null, "a", 123), "b", 456)
+        \\check("a", sub.value("a"), 123)
+        \\check("b", sub.value("b"), 456)
+        \\const base = new TimeoutContext(10)
+        \\check("cancel", typeof base.cancel, "function")
+        \\const [deadline, ok] = base.deadline()
+        \\check("deadline", ok, true)
+        \\check("low", deadline.before(new DateTime().add(-2e9).time()), false)
+        \\check("high", deadline.after(new DateTime().add(12e9).time()), false)
+        \\check("inherited", new TimeoutContext(10, new Context(null, "test", "123")).value("test") == 123, true)
+        \\const cookie = new Cookie({ name: "example_name", value: "example_value", path: "/example_path", domain: "example.com", maxAge: 10, secure: true, httpOnly: true, sameSite: 3 })
+        \\check("cookie", cookie.string(), "example_name=example_value; Path=/example_path; Domain=example.com; Max-Age=10; HttpOnly; Secure; SameSite=Strict")
+        \\const msg = new SubscriptionMessage({ name: "test", data: '{"test":123}' })
+        \\check("name", msg.name, "test")
+        \\check("data", String.fromCharCode(...msg.data), '{"test":123}')
+        \\let calls = 0
+        \\const cmd = new Command({ use: "test", run: (c, args) => { calls++ } })
+        \\cmd.run(null, [])
+        \\check("use", cmd.use, "test")
+        \\check("calls", calls, 1)
+        \\check("body", new RequestInfo({ body: { name: "test2" } }).body?.name, "test2")
+        \\check("middleware", !!new Middleware(e => {}, 10, "test"), true)
+    );
+}
+
+test "TestBindCoreReaderToString, TestBindCoreToBytes and rooted files" {
+    try runScript(
+        \\const dir = $filepath.join($os.tempDir(), "pz-" + $security.randomString(10))
+        \\$os.mkdirAll(dir, 0o755)
+        \\try {
+        \\    $os.writeFile($filepath.join(dir, "a"), "test", 0o644)
+        \\    const root = $os.openRoot(dir)
+        \\    const stream = root.fs().open("a")
+        \\    check("reader", readerToString(stream), "test")
+        \\    stream.close()
+        \\    for (const path of ["../a", "/a", "x/../a", "a/"]) throws(path, () => root.open(path))
+        \\    for (const content of ["h\u00e9", [104, 195, 169], toBytes("h\u00e9"), new Uint8Array([104, 195, 169]).buffer, Buffer.from("h\u00e9")]) {
+        \\        const file = $filesystem.fileFromBytes(content, "a.txt")
+        \\        check("file size", file.size, 3)
+        \\        check("file content", readerToString(file.reader.open()), "h\u00e9")
+        \\    }
+        \\    for (const content of ["", null, 5, { a: 1 }]) throws("content " + content, () => $filesystem.fileFromBytes(content, "a.txt"))
+        \\    for (const file of [$filesystem.fileFromBytes("test", "a.txt"), $filesystem.fileFromPath($filepath.join(dir, "a"))]) {
+        \\        for (let i = 0; i < 2; i++) {
+        \\            const opened = file.reader.open()
+        \\            check("file reader", readerToString(opened), "test")
+        \\            opened.close()
+        \\        }
+        \\    }
+        \\    root.close()
+        \\    throws("closed", () => root.open("a"))
+        \\    const reader = $os.openInRoot(dir, "a")
+        \\    for (const [value, expected] of [[null, ""], ["test", "test"], [-12.4, "-12.4"], [true, "true"],
+        \\        [[1,2,3], "\x01\x02\x03"], [reader, "test"], [{test:123}, '{"test":123}'], [{Name:"123"}, '{"Name":"123"}']]) {
+        \\        const result = toBytes(value)
+        \\        check("array", Array.isArray(result), true)
+        \\        check("bytes", String.fromCharCode(...result), expected)
+        \\    }
+        \\    reader.close()
+        \\    const file = $os.dirFS(dir).open("a")
+        \\    check("prefix", readerToString(file, 2), "te")
+        \\    check("rest", toString(file), "st")
+        \\    file.close()
+        \\} finally { $os.removeAll(dir) }
+    );
+}
+
+test "TestBindForms" {
+    try runScript(
+        \\const forms = [AppleClientSecretCreateForm, RecordUpsertForm, TestEmailSendForm, TestS3FilesystemForm]
+        \\check("bind count", forms.filter(f => typeof f === "function").length, 4)
+        \\const upsert = new RecordUpsertForm($app, e.record)
+        \\let dryCalls = 0
+        \\upsert.drySubmit((tx, clone) => {
+        \\    check("clone", clone.id, e.record.id)
+        \\    check("saved", tx.findRecordById("demo2", clone.id).getString("title"), "changed")
+        \\    dryCalls++
+        \\})
+        \\check("dryCalls", dryCalls, 1)
+        \\check("default", upsert.hasManageAccess(), false)
+        \\upsert.grantManagerAccess()
+        \\check("manager", upsert.hasManageAccess(), true)
+        \\upsert.resetAccess()
+        \\check("reset", upsert.hasManageAccess(), false)
+        \\const storage = new TestS3FilesystemForm($app)
+        \\throws("empty", () => storage.validate())
+        \\storage.filesystem = "backups"
+        \\storage.validate()
+    );
+}
+
+test "TestCronBindsCount and a failed job writes a log" {
+    var f: Fixture = undefined;
+    try f.init(&.{.{ "cron.pb.js",
+        \\if ([cronAdd, cronRemove].filter(x => typeof x === "function").length !== 2) throw new Error("loader")
+        \\cronAdd("broken", "* * * * *", () => { throw new Error("broken job") })
+        \\onRecordUpdate(e => {
+        \\    if ([cronAdd, cronRemove].filter(x => typeof x === "function").length !== 2) throw new Error("executor")
+        \\    e.next()
+        \\}, "demo2")
+    }});
+    defer f.deinit();
+    const app = f.t.app;
+    const arena = f.t.arena.allocator();
+    try @import("../../core/settings_query.zig").reload(app, arena);
+    const writer = try @import("../../core/log_printer.zig").LogWriter.init(app, .{});
+    defer writer.deinit();
+    app.shared.logger = writer;
+    defer app.shared.logger = null;
+    var failure: events.Failure = .{};
+    try f.save("demo2", "title", "changed", &failure);
+    const logs = @import("../../core/log_query.zig");
+    const before = try logs.count(app, arena, &.{});
+    const jobs = try app.cron().list(arena);
+    defer for (jobs) |job| job.release();
+    for (jobs) |job| {
+        if (std.mem.eql(u8, job.id, "broken")) job.run();
+    }
+    writer.flush();
+    try testing.expectEqual(before + 1, try logs.count(app, arena, &.{}));
+}
+
+test "TestBindCoreCount and TestBindCoreMailerMessage" {
+    try runScript(
+        \\const names = "readerToString toBytes toString sleep arrayOf unmarshal Context TimeoutContext DynamicModel nullString nullFloat nullInt nullBool nullArray nullObject Record Collection FieldsList Field NumberField BoolField TextField URLField EmailField EditorField PasswordField DateField AutodateField JSONField RelationField SelectField FileField GeoPointField MailerMessage Command RequestInfo Middleware Timezone DateTime ValidationError Cookie SubscriptionMessage".split(" ")
+        \\check("core", names.filter(name => typeof globalThis[name] === "function").length, 42)
+        \\const address = name => ({ name, address: name + "@example.com" })
+        \\const message = new MailerMessage({
+        \\    from: address("test_from"),
+        \\    to: [address("test_to1"), address("test_to2")],
+        \\    bcc: [address("test_bcc1"), address("test_bcc2")],
+        \\    cc: [address("test_cc1"), address("test_cc2")],
+        \\    subject: "test_subject", html: "test_html", text: "test_text", headers: { header1: "a", header2: "b" }
+        \\})
+        \\check("mail", JSON.stringify(message), '{"from":{"Name":"test_from","Address":"test_from@example.com"},"to":[{"Name":"test_to1","Address":"test_to1@example.com"},{"Name":"test_to2","Address":"test_to2@example.com"}],"bcc":[{"Name":"test_bcc1","Address":"test_bcc1@example.com"},{"Name":"test_bcc2","Address":"test_bcc2@example.com"}],"cc":[{"Name":"test_cc1","Address":"test_cc1@example.com"},{"Name":"test_cc2","Address":"test_cc2@example.com"}],"subject":"test_subject","html":"test_html","text":"test_text","headers":{"header1":"a","header2":"b"},"attachments":{},"inlineAttachments":{}}')
+    );
+}
+
+test "App configuration and shared store" {
+    try runScript(
+        \\check("boot", $app.isBootstrapped(), true)
+        \\check("dir", $app.dataDir().length > 0, true)
+        \\check("dev", typeof $app.isDev(), "boolean")
+        \\check("env", $app.encryptionEnv(), "")
+        \\const s = $app.store()
+        \\s.reset({})
+        \\for (const [key, value, expected] of [["test1",1,true],["test2",2,true],["test3",3,false],["test2",4,true]]) {
+        \\    check(key, s.setIfLessThanLimit(key, value, 2), expected)
+        \\    check("present", s.has(key), expected)
+        \\    check("value", s.get(key), expected ? value : null)
+        \\}
+        \\check("length", s.length(), 2)
+        \\check("values", s.values().sort().join(), "1,4")
+        \\s.remove("test2")
+        \\check("keys", s.keys().join(), "test1")
+        \\const input = {nested: [7]}
+        \\s.set("obj", input)
+        \\input.nested[0] = 9
+        \\s.getAll().obj.nested[0] = 11
+        \\check("owned", e.app.store().get("obj").nested[0], 7)
+        \\s.reset({a: false})
+        \\check("reset", s.length(), 1)
+        \\let n = 0
+        \\check("existing", s.getOrSet("a", () => ++n), false)
+        \\check("new", s.getOrSet("b", () => ++n), 1)
+        \\throws("getter", () => s.reset({a: 1, get b(){throw Error("bad")}}))
+        \\check("atomic", s.get("a"), false)
+        \\s.removeAll()
+        \\check("empty", s.length(), 0)
+    );
+}
+
+test "App services from a handler" {
+    try runScript(
+        \\const config = $app.settings()
+        \\config.meta.appName = "Test settings"
+        \\$app.save(config)
+        \\check("settings", $app.settings().meta.appName, "Test settings")
+        \\config.smtp.password = "hidden1"; config.s3.secret = "hidden2"; config.backups.s3.secret = "hidden3"
+        \\check("no secrets in JSON", JSON.stringify(config).includes("hidden"), false)
+        \\$app.save(config)
+        \\check("secrets kept", [$app.settings().smtp.password, $app.settings().s3.secret, $app.settings().backups.s3.secret].join(), "hidden1,hidden2,hidden3")
+        \\const logger = $app.logger().with("id", e.record.id).withGroup("test")
+        \\for (const level of ["info","debug","warn","error"]) logger[level]("message", "count", 1)
+        \\for (const fs of [$app.newFilesystem(), $app.newBackupsFilesystem()]) {
+        \\    check("missing", fs.exists("absent.txt"), false)
+        \\    fs.close()
+        \\}
+        \\const cron = $app.cron()
+        \\const initial = cron.total()
+        \\cron.add("sample", "@daily", () => {})
+        \\cron.mustAdd("sample", "@hourly", () => {})
+        \\check("job", cron.jobs().find(j => j.id() === "sample").expression(), "0 * * * *")
+        \\check("total", cron.total(), initial + 1)
+        \\cron.remove("sample")
+        \\check("removed", cron.total(), initial)
+        \\const broker = $app.subscriptionsBroker()
+        \\check("count", broker.totalClients(), 0)
+        \\check("clients", broker.clients().length, 0)
+        \\check("chunks", broker.chunkedClients(2).length, 0)
+        \\throws("not found", () => broker.clientById("missing"))
+        \\const r = e.record
+        \\const info = new RequestInfo()
+        \\check("locked", $app.canAccessRecord(r, info, null), false)
+        \\check("open", $app.canAccessRecord(r, info, ""), true)
+        \\check("expand", Object.keys($app.expandRecord(r, [])).length, 0)
+        \\check("bad relation", Object.keys($app.expandRecords([r], ["missing"]))[0], "missing")
+        \\const user = $app.findAuthRecordByEmail("users", "test@example.com")
+        \\const token = user.newAuthToken()
+        \\check("token", $app.findAuthRecordByToken(token, "auth").id, user.id)
+        \\throws("type", () => $app.findAuthRecordByToken(token, "file"))
+        \\check("shared", $app.unsafeWithoutHooks().dataDir(), $app.dataDir())
+    );
+}
+
+test "$template loads strings and files, escapes, and calls script functions" {
+    try runScript(
+        \\check("string", $template.loadString("<p>{{.name}}</p>").render({ name: "<b>" }), "<p>&lt;b&gt;</p>")
+        \\check("raw", $template.loadString("{{raw .html}}").render({ html: "<i>x</i>" }), "<i>x</i>")
+        \\const suffix = "!"
+        \\const loud = $template.addFuncs({ loud: (s) => s.toUpperCase() + suffix })
+        \\check("func", loud.loadString("{{loud .a}}").render({ a: "x" }), "X!")
+        \\$template.addFuncs({ fails: () => { throw new Error("no luck") } })
+        \\check("thrown", throws("fails", () => $template.loadString("{{fails}}").render(null)).includes("no luck"), true)
+        \\$os.writeFile(__hooks + "/layout.html", "<h1>{{template \"body\" .}}</h1>", 0o644)
+        \\$os.writeFile(__hooks + "/body.html", "{{define \"body\"}}{{.title}}{{end}}", 0o644)
+        \\check("files", $template.loadFiles(__hooks + "/layout.html", __hooks + "/body.html").render({ title: "t" }), "<h1>t</h1>")
+        \\check("fs", $template.loadFS($os.dirFS(__hooks), "layout.html", "body.html").render({ title: "u" }), "<h1>u</h1>")
+        \\throws("missing", () => $template.loadFiles(__hooks + "/absent.html").render({}))
+    );
+}
+
+test "process.env, Buffer and the built in modules" {
+    try runScript(
+        \\check("env", typeof process.env.PATH, "string")
+        \\check("same env", process.env === process.env, true)
+        \\check("utf8", Buffer.from("h\u00e9").toString("hex"), "68c3a9")
+        \\check("hex", Buffer.from("68c3a9zz", "hex").toString(), "h\u00e9")
+        \\check("base64", Buffer.from("hello?>").toString("base64"), "aGVsbG8/Pg==")
+        \\check("base64url", Buffer.from("hello?>").toString("base64url"), "aGVsbG8_Pg")
+        \\check("decode", Buffer.from("aGVs\nbG8_Pg", "base64").toString(), "hello?>")
+        \\check("alloc", Buffer.alloc(5, "ab").toString(), "ababa")
+        \\check("concat", Buffer.concat([Buffer.from("a"), Buffer.from("bc")]).toString(), "abc")
+        \\check("length", Buffer.byteLength("h\u00e9"), 3)
+        \\check("is", Buffer.isBuffer(Buffer.alloc(1).slice(0)), true)
+        \\check("equals", [Buffer.from("a").equals(Buffer.from("a")), Buffer.from("a").equals(Buffer.from("ab"))].join(), "true,false")
+        \\check("is not", Buffer.isBuffer(new Uint8Array(1)), false)
+        \\check("array", Buffer.from([104, 105]).toString(), "hi")
+        \\check("require buffer", require("node:buffer").Buffer, Buffer)
+        \\check("require console", require("console"), console)
+        \\check("require process", require("node:process"), process)
+        \\check("format", require("util").format("%s=%d", "a", 1), "a=1")
+    );
+}
+
+const mail_hooks =
+    \\onMailerRecordVerificationSend((e) => {
+    \\    if (e.record.email() !== "test@example.com" || e.tags().indexOf("users") < 0) throw new Error("record or tags")
+    \\    if (typeof e.meta.token !== "string" || !e.mailer.send) throw new Error("meta or mailer")
+    \\    e.message.subject = "changed " + e.message.to[0].address
+    \\    e.message.headers["X-One"] = "1"
+    \\    e.next()
+    \\})
+    \\onMailerSend((e) => {
+    \\    e.message.subject += "!"
+    \\    e.message.cc.push({ address: "cc@example.com" })
+    \\    if (e.message.headers["X-One"] !== "1") throw new Error("header")
+    \\    e.next()
+    \\})
+;
+
+test "the mail hooks send what the scripts changed" {
+    var f: Fixture = undefined;
+    try f.init(&.{.{ "main.pb.js", mail_hooks }});
+    defer f.deinit();
+    const Sent = struct {
+        var subject: [128]u8 = undefined;
+        var length: usize = 0;
+        var copies: usize = 0;
+        fn take(_: ?*anyopaque, e: *events.MailerEvent, _: *events.MailerHook.Chain) anyerror!void {
+            length = @min(e.message.subject.len, subject.len);
+            @memcpy(subject[0..length], e.message.subject[0..length]);
+            copies = e.message.cc.len;
+        }
+    };
+    // Bound after the scripts, and without `next`: nothing leaves the test.
+    _ = try f.t.app.hooks().on_mailer_send.bind(.{ .call = Sent.take });
+    const arena = f.t.arena.allocator();
+    const record = try record_query.findAuthRecordByEmail(f.t.app, arena, try f.t.collection("users"), "test@example.com");
+    try @import("../../mails/send.zig").verification(f.t.app, arena, record);
+    try testing.expectEqualStrings("changed test@example.com!", Sent.subject[0..Sent.length]);
+    try testing.expectEqual(1, Sent.copies);
+}
+
+test "onRecordEnrich has the request info and the tags" {
+    var f: Fixture = undefined;
+    try f.init(&.{.{ "main.pb.js",
+        \\onRecordEnrich((e) => {
+        \\    const info = e.requestInfo
+        \\    e.record.set("title", [info.context, info.auth, info.hasSuperuserAuth(), e.tags()[0]].join())
+        \\    e.next()
+        \\}, "demo2")
+    }});
+    defer f.deinit();
+    const record = try Record.init(f.t.arena.allocator(), f.t.app.io(), try f.t.collection("demo2"));
+    try enrichAll(&f, &.{record});
+    try testing.expectEqualStrings("default,,false,demo2", try record.getString("title"));
 }

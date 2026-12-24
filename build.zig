@@ -34,6 +34,11 @@ pub fn build(b: *std.Build) void {
         },
     });
     pocketzig.addOptions("build_options", options);
+    const packer = b.addExecutable(.{
+        .name = "pack",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ui/pack.zig"), .target = b.graph.host }),
+    });
+    pocketzig.addAnonymousImport("jsvm_types", .{ .root_source_file = packTypes(b, packer) });
 
     const exe = b.addExecutable(.{
         .name = "pocketzig",
@@ -45,7 +50,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "pocketzig", .module = pocketzig },
                 .{ .name = "zio", .module = zio },
-                .{ .name = "ui_files", .module = packUi(b) },
+                .{ .name = "ui_files", .module = packUi(b, packer) },
             },
         }),
     });
@@ -91,12 +96,17 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 }
 
+/// PocketBase's types of the script functions, for editors: gzip, written to the data directory when the program starts.
+fn packTypes(b: *std.Build, packer: *std.Build.Step.Compile) std.Build.LazyPath {
+    const pack = b.addRunArtifact(packer);
+    pack.addArg("--file");
+    pack.addFileArg(b.path(".reference/pocketbase/plugins/jsvm/internal/types/generated/types.d.ts"));
+    return pack.addOutputFileArg("types.d.ts.gz");
+}
+
 /// The Admin UI, compressed at build time into a module with a table of its files (src/ui/pack.zig).
-fn packUi(b: *std.Build) *std.Build.Module {
-    const pack = b.addRunArtifact(b.addExecutable(.{
-        .name = "pack-ui",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/ui/pack.zig"), .target = b.graph.host }),
-    }));
+fn packUi(b: *std.Build, packer: *std.Build.Step.Compile) *std.Build.Module {
+    const pack = b.addRunArtifact(packer);
     const dist = b.option([]const u8, "ui-dist", "The built Admin UI") orelse ".reference/pocketbase/ui/dist";
     pack.addDirectoryArg(b.path(dist));
     // The names of the assets hold their hashes, and this file names them.

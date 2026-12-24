@@ -217,10 +217,12 @@ fn serveFile(request: *hooks.FileDownload) Event.Error!void {
 
 /// fsys.Serve of the chosen file.
 fn send(request: *hooks.FileDownload) !void {
-    const e = request.api.event;
-    const storage = request.storage;
+    try serveStorage(request.api.event, request.storage, request.served_path, request.served_name);
+}
+
+pub fn serveStorage(e: *Event, storage: *const Filesystem, path: Bytes, name: Bytes) !void {
     const head = std.mem.eql(u8, e.method, "HEAD");
-    const response = try storage.serve(e.arena, request.served_path, request.served_name, .{
+    const response = try storage.serve(e.arena, path, name, .{
         .head = head,
         .download = try e.queryFirst("download"),
         .range = e.requestHeader("Range"),
@@ -232,7 +234,7 @@ fn send(request: *hooks.FileDownload) !void {
     });
     // Before the headers go: a file that can not be read is still a 404.
     var buffer: [16 * 1024]u8 = undefined;
-    var file = try storage.reader(e.arena, request.served_path, &buffer);
+    var file = try storage.reader(e.arena, path, &buffer);
     defer file.close();
     for (response.headers) |header| {
         if (header.if_missing and e.responseHeader(header.name).len != 0) continue;

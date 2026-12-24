@@ -70,8 +70,11 @@ backups, cron, the Admin UI, JavaScript hooks and migrations.
 
 **Missing or not connected yet**
 - HTTPS with automatic certificates, HTTP/2, and the `update` command
-- Reloading hooks when a file changes, and Admin UI extensions
-- In scripts: `$os.dirFS`, `BindForms`, some of `$filesystem`, multipart headers
+- Admin UI extensions, and reloading hooks when a file changes on systems other than Linux
+- In scripts, and hooks that use them fail: direct database functions of `$app` (`db()`, `concurrentDB()`, `auxDB()`, `deleteTable()`, ...),
+  `createBackup()`, the functions for one-time password, MFA and sign-in records, `$app.onRecordCreate()` and the like, and smaller members of
+  requests, dates and queries. `test/compare/members` compares all that a script can reach with the real PocketBase
+- Changing `$app.settings()` in a hook has no effect until `$app.save()`
 - Real S3, mail and OAuth2 providers were not tried, only stand-ins
 - Only tested on Linux x86-64
 

@@ -1,11 +1,14 @@
 // Partial port of: plugins/jsvm/binds.go (of BindCore: toString, sleep, Record, DateTime, the errors; of $security the
-// hashes and random strings; $app. library.zig has more. Missing: $http, $mails, $apis, $filesystem, $template, the
-// mail and form constructors, router binds)
+// hashes and random strings; $app. library.zig has more. HTTP, mail, filesystem and router bindings
+// live in net_binds.zig and http_binds.zig; missing: complete $app method coverage)
 //! What scripts see of the app: `$app`, records, collections, dates and helpers.
 //!
 //! Records that a script makes or finds live in the arena of the running handler's event, so what a script puts
 //! from one record into another lives as long as the request.
 const std = @import("std");
+const subscriptions = @import("subscription_binds.zig");
+const templates = @import("template_binds.zig");
+const services = @import("app_binds.zig");
 const library = @import("library.zig");
 const cron = @import("../../tools/cron.zig");
 const ApiError = @import("../../tools/router/ApiError.zig");
@@ -42,6 +45,10 @@ pub const Classes = struct {
     date: Engine.Class(DateTime),
     json: Engine.Class(JsonRaw),
     app: Engine.Class(App),
+    store: Engine.Class(App.Store),
+    services: services.Classes,
+    subscriptions: subscriptions.Classes,
+    templates: templates.Classes,
 };
 
 /// The error classes. ApiError resolves its data as `safeErrorsData` of tools/router/error.go does.
@@ -221,13 +228,16 @@ pub const State = struct {
     arena: Allocator,
     /// Why the last save or delete failed, for the handler's event.
     failure: events.Failure = .{},
+    cron_add: ?*const fn (*Call, Bytes, Bytes, Value) anyerror!void = null,
     http: @import("http_binds.zig").State = .{},
     net: @import("net_binds.zig").State = .{},
+    templates: templates.State = .{},
     /// Where the fields are that scripts asked for last.
     known: [16]KnownField = @splat(.{}),
 
     /// Before the engine ends.
     pub fn deinit(state: *State) void {
+        state.templates.deinit(state.engine);
         for (&state.known) |*slot| state.engine.free(slot.name);
     }
     pub fn of(engine: *Engine) *State {
@@ -243,7 +253,12 @@ pub const State = struct {
             .date = try engine.defineClass(DateTime, "DateTime"),
             .json = try engine.defineClass(JsonRaw, "JSONRaw"),
             .app = try engine.defineClass(App, "App"),
+            .services = try services.bind(engine),
+            .subscriptions = try subscriptions.bind(engine),
+            .templates = try templates.bind(engine),
+            .store = try engine.defineClass(App.Store, "Store"),
         };
+        try @import("store_binds.zig").bind(engine, state.classes.store);
         try bindRecord(engine, state.classes.record);
         try bindDate(engine, state.classes.date);
         try bindJsonRaw(engine, state.classes.json);
@@ -251,6 +266,7 @@ pub const State = struct {
         const global = engine.global();
         defer engine.free(global);
         try engine.set(global, "$app", try engine.wrapPermanent(state.classes.app, &state.global_app));
+        try engine.set(global, "$template", try engine.wrapPermanent(state.classes.templates.registry, &state.templates));
         try engine.setFunction(global, "toString", toString);
         try engine.setFunction(global, "sleep", sleep);
         try state.http.init(engine);
@@ -281,6 +297,11 @@ pub fn errorText(err: anyerror) ?Bytes {
     return switch (err) {
         error.NoRows => "sql: no rows in result set",
         error.OutOfMemory => "out of memory",
+        error.MissingToken => "missing token",
+        error.EmptyFile => "cannot create an empty file",
+        error.NotBytes => "could not convert the value to []uint8",
+        error.InvalidTokenClaims => "missing or invalid token claims",
+        error.NotAuthRecord => "the token is not associated to an auth collection record",
         // Handlers inside each other: the same words for the depth limit and for the stack.
         error.StackOverflow, error.HandlersTooDeep => "Maximum call stack size exceeded",
         else => null,
@@ -352,7 +373,7 @@ pub fn recordList(engine: *Engine, records: []const *Record) anyerror!Value {
     return array;
 }
 
-fn fieldObject(engine: *Engine, arena: Allocator, field: anytype) anyerror!Value {
+pub fn fieldObject(engine: *Engine, arena: Allocator, field: anytype) anyerror!Value {
     var out: std.Io.Writer.Allocating = .init(arena);
     try field.write(arena, &out.writer);
     return callGlobal(engine, "__pbField", &.{try engine.newString(out.written())});
@@ -405,6 +426,10 @@ fn collectionRef(engine: *Engine, arena: Allocator, collection: *const Collectio
 fn bindRecord(engine: *Engine, class: Engine.Class(Record)) !void {
     try engine.property(class, "id", R.getId, R.setId);
     inline for (.{
+        .{ "getUnsavedFiles", R.unsaved }, .{ "getUploadedFiles", R.unsaved },
+        .{ "findFileFieldByFile", R.fileField }, .{ "getInt64", R.getInt },
+        .{ "marshalJSON", R.marshal }, .{ "unmarshalJSON", R.unmarshal },
+        .{ "postScan", R.postScan },
         .{ "get", R.get },                                     .{ "set", R.set },
         .{ "getRaw", R.getRaw },                               .{ "setRaw", R.setRaw },
         .{ "getString", R.getString },                         .{ "getBool", R.getBool },
@@ -430,6 +455,41 @@ fn bindRecord(engine: *Engine, class: Engine.Class(Record)) !void {
 }
 
 const R = struct {
+    fn unsaved(r: *Record, call: *Call, key: Bytes) !Value {
+        const result = try call.engine.newArray();
+        errdefer call.engine.free(result);
+        for (try r.unsavedFiles(key), 0..) |item, i| {
+            if (item != .file) continue;
+            const index = std.math.cast(u32, i) orelse return error.TooLarge;
+            const file = try r.arena.create(@import("../../tools/filesystem/file.zig"));
+            file.* = item.file.*;
+            try call.engine.setIndex(result, index, try call.engine.wrap(State.of(call.engine).net.classes.file, file));
+        }
+        return result;
+    }
+
+    fn fileField(r: *Record, call: *Call, name: Bytes) !Value {
+        const field = try r.findFileFieldByFile(name) orelse return .nil;
+        return fieldObject(call.engine, r.arena, field);
+    }
+
+    fn marshal(r: *Record, call: *Call) !Value {
+        var out: std.Io.Writer.Allocating = .init(call.arena);
+        try r.writeJson(&out.writer);
+        return call.engine.newBytes(out.written());
+    }
+
+    fn unmarshal(r: *Record, call: *Call, input: Value) !void {
+        const source = try json.parse(r.arena, try library.inputBytes(call, input), .strict);
+        if (source == .null) return;
+        if (source != .object) return error.InvalidJson;
+        try r.load(source.object);
+    }
+
+    fn postScan(r: *Record, _: *Call) !void {
+        try r.postScan();
+    }
+
     fn getId(r: *Record, _: *Call) Bytes {
         return r.id;
     }
@@ -600,6 +660,7 @@ fn bindDate(engine: *Engine, class: Engine.Class(DateTime)) !void {
     try engine.method(class, "isZero", D.isZero);
     try engine.method(class, "unix", D.unix);
     try engine.method(class, "unixMilli", D.unixMilli);
+    try engine.method(class, "time", D.asTime);
     try engine.method(class, "add", D.add);
     try engine.method(class, "sub", D.sub);
     try engine.method(class, "addDate", D.addDate);
@@ -624,6 +685,9 @@ const D = struct {
         return std.math.lossyCast(i64, @divFloor(time.ns, std.time.ns_per_ms));
     }
     /// Durations are nanoseconds, as in Go.
+    fn asTime(time: *DateTime, call: *Call) !Value {
+        return wrapDate(call.engine, State.of(call.engine).arena, time.*);
+    }
     fn add(time: *DateTime, call: *Call, nanos: i64) !Value {
         return wrapDate(call.engine, State.of(call.engine).arena, time.add(nanos));
     }
@@ -677,7 +741,8 @@ const J = struct {
 // Helpers.
 
 /// toString: texts as they are, numbers and booleans as written, null as "", the rest as JSON.
-fn toString(call: *Call, value: Value) !Value {
+fn toString(call: *Call, value: Value, max: i64) !Value {
+    if (try @import("net_binds.zig").readValue(call, value, max)) |bytes| return call.engine.newString(bytes);
     const engine = call.engine;
     if (value.isNil()) return engine.newString("");
     if (!value.isObject()) return engine.newString(try engine.string(call.arena, value));
@@ -744,6 +809,23 @@ fn randomStringWithAlphabet(call: *Call, length: i64, letters: Bytes) !Bytes {
 
 fn bindApp(engine: *Engine, class: Engine.Class(App)) !void {
     inline for (.{
+        .{ "unsafeWithoutHooks", services.unsafeWithoutHooks },
+        .{ "canAccessRecord", services.canAccessRecord },
+        .{ "expandRecord", services.expandRecord },
+        .{ "expandRecords", services.expandRecords },
+        .{ "findAuthRecordByToken", services.findAuthRecordByToken },
+        .{ "subscriptionsBroker", subscriptions.subscriptionsBroker },
+        .{ "cron", services.cron },
+        .{ "newMailClient", services.mailClient },
+        .{ "settings", services.settings },
+        .{ "logger", services.logger },
+        .{ "newFilesystem", services.filesystem },
+        .{ "newBackupsFilesystem", services.backups },
+        .{ "store", A.store },
+        .{ "dataDir", A.dataDir },
+        .{ "isDev", A.isDev },
+        .{ "isBootstrapped", A.isBootstrapped },
+        .{ "encryptionEnv", A.encryptionEnv },
         .{ "findCollectionByNameOrId", A.findCollectionByNameOrId },
         .{ "findRecordById", A.findRecordById },
         .{ "findRecordsByIds", A.findRecordsByIds },
@@ -768,6 +850,27 @@ fn bindApp(engine: *Engine, class: Engine.Class(App)) !void {
 }
 
 const A = struct {
+    fn store(app: *App, call: *Call) !Value {
+        return call.engine.wrap(State.of(call.engine).classes.store, app.store());
+    }
+
+    fn dataDir(app: *App, _: *Call) Bytes {
+        return app.shared.data_dir;
+    }
+
+    fn isDev(app: *App, _: *Call) bool {
+        return app.shared.dev;
+    }
+
+    fn encryptionEnv(app: *App, _: *Call) Bytes {
+        return app.shared.encryption_env;
+    }
+
+    fn isBootstrapped(_: *App, _: *Call) bool {
+        // Both pools are required to construct an App and outlive every engine.
+        return true;
+    }
+
     /// The collection of a name, an id or a collection object.
     fn resolve(app: *App, call: *Call, value: Value) !*const Collection {
         const state = State.of(call.engine);
@@ -864,6 +967,10 @@ const A = struct {
 
     fn write(app: *App, call: *Call, value: Value, comptime action: fn (App, Allocator, events.Model, *events.Failure) anyerror!void) !void {
         const state = State.of(call.engine);
+        if (try call.engine.unwrap(state.classes.services.settings, value)) |config| {
+            try config.read(state.arena, .{ .object = try call.engine.fieldsJson(state.arena, value, 0) });
+            return act(app.*, call, config.model(), action);
+        }
         if (try call.engine.unwrap(state.classes.record, value)) |record|
             return act(app.*, call, .{ .record = record }, action);
         if (try collectionOf(call.engine, state.arena, value) == null)
@@ -877,6 +984,9 @@ const A = struct {
         made.* = .{};
         if (id.len > 0) made.* = (try collections.findByNameOrId(app.*, state.arena, id)).*;
         try made.fromJson(state.arena, state.io, try library.parsed(call.engine, state.arena, value));
+        const checks = try call.engine.get(value, "__integrityChecks");
+        defer call.engine.free(checks);
+        if (checks.isBool()) made.integrity_checks = try call.engine.toBool(checks);
         try act(app.*, call, .{ .collection = made }, action);
         if (action == deleteAny or action == validateAny) return;
         const ref = try collectionRef(call.engine, state.arena, made);

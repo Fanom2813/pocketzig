@@ -1,6 +1,7 @@
 // Ported from: ui/embed.go (the files are embedded compressed, by this build step)
 //! `pack <dist> <out>`: writes `files.zig` into `out`, a table of every file of `dist` with its path, MIME type,
 //! ETag and bytes, which are gzip unless that does not make them smaller.
+//! `pack --file <file> <out>` compresses one file.
 const std = @import("std");
 const Io = std.Io;
 const flate = std.compress.flate;
@@ -29,8 +30,12 @@ const types = std.StaticStringMap(Bytes).initComptime(.{
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 3) return error.ExpectedDistAndOutput;
     const io = init.io;
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--file")) {
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, args[2], arena, .limited(64 << 20));
+        return Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = try compress(arena, bytes) });
+    }
+    if (args.len != 3) return error.ExpectedDistAndOutput;
     var dist = try Io.Dir.cwd().openDir(io, args[1], .{ .iterate = true });
     defer dist.close(io);
     var out = try Io.Dir.cwd().createDirPathOpen(io, args[2], .{});

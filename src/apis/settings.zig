@@ -66,22 +66,21 @@ fn testStorage(e: *Event) Event.Error!void {
     const config = if (backups) a.settings.value.backups.s3 else a.settings.value.s3;
     const prefix = "Failed to test the S3 filesystem. Raw error: \n";
     if (!config.enabled) return e.badRequestError(prefix ++ "S3 storage filesystem is not enabled", .none);
-    probe(a, backups) catch |err| return e.badRequestError(try e.arena.print(prefix ++ "{s}", .{@errorName(err)}), .none);
+    probe(a.app, e.arena, backups) catch |err| return e.badRequestError(try e.arena.print(prefix ++ "{s}", .{@errorName(err)}), .none);
     e.noContent(204);
 }
 
-fn probe(a: *@import("ApiEvent.zig"), backups: bool) !void {
-    const arena = a.event.arena;
-    var fs = if (backups) try @import("../core/backup.zig").newFilesystem(a.app, arena) else try @import("../core/record_files.zig").newFilesystem(a.app, arena);
+pub fn probe(app: @import("../core/App.zig"), arena: std.mem.Allocator, backups: bool) !void {
+    var fs = if (backups) try @import("../core/backup.zig").newFilesystem(app, arena) else try @import("../core/record_files.zig").newFilesystem(app, arena);
     defer fs.close();
     var suffix: [5]u8 = undefined;
-    try @import("../tools/security/random.zig").randomString(a.app.io(), &suffix, "abcdefghijklmnopqrstuvwxyz0123456789");
+    try @import("../tools/security/random.zig").randomString(app.io(), &suffix, "abcdefghijklmnopqrstuvwxyz0123456789");
     const prefix = try arena.print("pb_settings_test_{s}", .{suffix});
     try fs.upload("test", try arena.print("{s}/test.txt", .{prefix}));
     try fs.deletePrefix(arena, prefix);
 }
 
-const Mail = struct { email: Bytes = "", template: Bytes = "", collection: Bytes = "" };
+pub const Mail = struct { email: Bytes = "", template: Bytes = "", collection: Bytes = "" };
 
 fn testEmail(e: *Event) Event.Error!void {
     const a = e.api orelse return error.Internal;
@@ -96,29 +95,28 @@ fn testEmail(e: *Event) Event.Error!void {
     try errors.field(e.arena, "template", validation.required(form.template.len == 0) orelse
         validation.membership(form.template, &.{ "verification", "password-reset", "email-change", "otp", "login-alert" }, false));
     if (errors.filter() != null) return e.badRequestError("Failed to send the test email.", .{ .fields = errors });
-    send(a, c orelse return error.Internal, form) catch |err|
+    send(a.app, e.arena, c orelse return error.Internal, form) catch |err|
         return e.badRequestError(try e.arena.print("Failed to send the test email. Raw error: \n{s}", .{@errorName(err)}), .none);
     e.noContent(204);
 }
 
-fn send(a: *@import("ApiEvent.zig"), c: *const @import("../core/Collection.zig"), form: Mail) !void {
-    const arena = a.event.arena;
-    const record = try @import("../core/Record.zig").init(arena, a.app.io(), c);
+pub fn send(app: @import("../core/App.zig"), arena: std.mem.Allocator, c: *const @import("../core/Collection.zig"), form: Mail) !void {
+    const record = try @import("../core/Record.zig").init(arena, app.io(), c);
     for (c.fields.items()) |*field| {
         if (!field.hidden()) try record.set(field.name(), .{ .text = try arena.print("__pb_test_{s}__", .{field.name()}) });
     }
     try record.refreshTokenKey();
     try record.setEmail(form.email);
     const mails = @import("../mails/send.zig");
-    if (std.mem.eql(u8, form.template, "verification")) return mails.verification(a.app, arena, record);
-    if (std.mem.eql(u8, form.template, "password-reset")) return mails.passwordReset(a.app, arena, record);
-    if (std.mem.eql(u8, form.template, "email-change")) return mails.changeEmail(a.app, arena, record, form.email);
+    if (std.mem.eql(u8, form.template, "verification")) return mails.verification(app, arena, record);
+    if (std.mem.eql(u8, form.template, "password-reset")) return mails.passwordReset(app, arena, record);
+    if (std.mem.eql(u8, form.template, "email-change")) return mails.changeEmail(app, arena, record, form.email);
     if (std.mem.eql(u8, form.template, "login-alert")) {
         var buffer: [48]u8 = undefined;
-        const now = @import("../tools/types/DateTime.zig").now(a.app.io());
-        return mails.authAlert(a.app, arena, record, try arena.print("{s} - TEST_IP TEST_USER_AGENT", .{now.string(&buffer)}), mails.background_timeout);
+        const now = @import("../tools/types/DateTime.zig").now(app.io());
+        return mails.authAlert(app, arena, record, try arena.print("{s} - TEST_IP TEST_USER_AGENT", .{now.string(&buffer)}), mails.background_timeout);
     }
-    return mails.otp(a.app, arena, record, "_PB_TEST_OTP_ID_", "123456");
+    return mails.otp(app, arena, record, "_PB_TEST_OTP_ID_", "123456");
 }
 
 fn apple(e: *Event) Event.Error!void {

@@ -83,6 +83,7 @@ pub fn bootstrap(gpa: Allocator, io: std.Io, data_dir: Bytes, options: Options) 
     // Before the settings are read, which configure it.
     const logger = try LogWriter.init(app, .{ .dev = options.dev });
     errdefer logger.deinit();
+    app.shared.logger = logger;
     _ = try app.hooks().on_terminate.bind(.{ .id = flush_id, .priority = -999, .ctx = logger, .call = flushLogs });
     if (options.bind) |bindUser| try bindUser(app);
 

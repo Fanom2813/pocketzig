@@ -157,6 +157,9 @@ test "the request and the response of a script" {
     try f.init(
         \\routerAdd("POST", "/echo", (e) => {
         \\    const r = e.request
+        \\    r.setPathValue("extra", "updated")
+        \\    if (e.request.pathValue("extra") !== "updated") throw new Error("path")
+        \\    if (r.context().value("missing") !== null) throw new Error("context")
         \\    e.response.header().set("X-Method", r.method)
         \\    e.setCookie(new Cookie({ name: "a", value: "b c", path: "/", httpOnly: true, sameSite: 2 }))
         \\    const data = new DynamicModel({ name: "", age: 0 })
@@ -340,4 +343,173 @@ test "requests leave nothing behind in an engine" {
             return err;
         };
     }
+}
+
+test "multipart headers, fileFromMultipart, uploadMultipart and bindBody into Record" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\routerAdd("POST", "/upload", e => {
+        \\    const header = e.request.multipartForm.file.file_many[0]
+        \\    if (header.header.get("Content-Type") !== "text/plain") throw new Error("mime")
+        \\    const file = $filesystem.fileFromMultipart(header)
+        \\    if (file.originalName !== "sample.txt" || file.size !== 4) throw new Error("file")
+        \\    const record = new Record(e.app.findCollectionByNameOrId("demo1"))
+        \\    e.bindBody(record)
+        \\    if (!record.getUnsavedFiles("file_many")[0].name.startsWith("sample_")) throw new Error("record")
+        \\    const local = $filesystem.local(__hooks)
+        \\    try {
+        \\        local.uploadMultipart(header, "saved.txt")
+        \\        local.serve(e.response, e.request, "saved.txt", "sample.txt")
+        \\    } finally { local.close() }
+        \\})
+        \\routerAdd("GET", "/public/{path...}", $apis.static($os.dirFS(__hooks), false))
+        \\routerAdd("GET", "/root/{path...}", $apis.static($os.openRoot(__hooks).fs(), false))
+    );
+    defer f.deinit();
+    const a = f.t.arena.allocator();
+    const response = try f.send(a, .{
+        .method = "POST",
+        .path = "/upload",
+        .headers = &.{.{ .key = "Content-Type", .value = "multipart/form-data; boundary=abc" }},
+        .body = "--abc\r\nContent-Disposition: form-data; name=\"file_many\"; filename=\"sample.txt\"\r\nContent-Type: text/plain\r\n\r\ntest\r\n--abc--\r\n",
+    });
+    try expect(response, 200, "test");
+    try expect(try f.send(a, .{ .path = "/public/saved.txt" }), 200, "test");
+    try expect(try f.send(a, .{ .path = "/root/saved.txt" }), 200, "test");
+    if (@import("builtin").os.tag != .windows) {
+        try f.t.tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.txt", .data = "outside" });
+        try f.t.tmp.dir.symLink(testing.io, "../outside.txt", "pb_hooks/link.txt", .{});
+        try expect(try f.send(a, .{ .path = "/public/link.txt" }), 200, "outside");
+        const blocked = try f.send(a, .{ .path = "/root/link.txt" });
+        try testing.expectEqual(404, blocked.status());
+    }
+}
+
+test "bindBody rejects JSON scalars and arrays and leaves both targets unchanged on null or empty input" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\routerAdd("POST", "/bind", e => {
+        \\    const record = new Record(e.app.findCollectionByNameOrId("demo1"), { text: "kept" })
+        \\    const object = {}
+        \\    const bind = target => {
+        \\        try { e.bindBody(target); return "ok" } catch (err) { return "error" }
+        \\    }
+        \\    const results = [bind(record), bind(object)]
+        \\    if (record.getString("text") !== "kept" || Object.keys(object).length) throw new Error("target changed")
+        \\    return e.string(200, results.join(","))
+        \\})
+    );
+    defer f.deinit();
+    for ([_]struct { Bytes, Bytes }{
+        .{ "[]", "error,error" }, .{ "null", "ok,ok" }, .{ "1", "error,error" },
+        .{ "\"x\"", "error,error" }, .{ "", "ok,ok" },
+    }) |case| {
+        const result = try f.send(f.t.arena.allocator(), .{
+            .path = "/bind", .method = "POST", .body = case[0],
+            .headers = &.{.{ .key = "Content-Type", .value = "application/json" }},
+        });
+        try testing.expectEqual(200, result.status());
+        try testing.expectEqualStrings(case[1], result.output);
+    }
+}
+
+test "the realtime hooks: the client, the message, the timeouts and the subscriptions" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\onRealtimeConnectRequest((e) => {
+        \\    if (e.idleTimeout !== 300000000000) throw new Error("idle " + e.idleTimeout)
+        \\    e.idleTimeout = 1000000
+        \\    e.maxTimeout = 1000000
+        \\    e.client.set("seen", 1)
+        \\    e.client.subscribe("a", "b")
+        \\    e.client.unsubscribe("a")
+        \\    if (!e.client.hasSubscription("b") || e.client.hasSubscription("a")) throw new Error("subscriptions")
+        \\    e.client.unset("seen")
+        \\    e.next()
+        \\})
+        \\onRealtimeMessageSend((e) => {
+        \\    if (e.request.method !== "GET" || e.client.isDiscarded()) throw new Error("request")
+        \\    e.message.name = "X_" + e.message.name
+        \\    e.message.data = '{"changed":true}'
+        \\    e.next()
+        \\})
+    );
+    defer f.deinit();
+    // The message hook is one of the app, which the plugin bound at its start.
+    try testing.expect(f.t.app.hooks().on_realtime_message_send.length() > 0);
+    const response = try f.send(f.t.arena.allocator(), .{ .path = "/api/realtime" });
+    try expect(response, 200, "event:X_PB_CONNECT\ndata:{\"changed\":true}");
+}
+
+test "request hooks: collection, tags, settings and collections" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\onRecordViewRequest((e) => {
+        \\    e.response.header().set("X-Seen", e.collection.name + " " + e.tags()[1])
+        \\    e.next()
+        \\})
+        \\onSettingsListRequest((e) => {
+        \\    e.settings.meta.appName = "from a script"
+        \\    e.next()
+        \\})
+        \\onCollectionsListRequest((e) => {
+        \\    e.response.header().set("X-Count", String(e.collections.length > 0 && !!e.collections[0].name))
+        \\    e.next()
+        \\})
+    );
+    defer f.deinit();
+    const a = f.t.arena.allocator();
+    const users = try f.t.collection("_superusers");
+    const su = try @import("../../core/record_query.zig").findAuthRecordByEmail(f.t.app, a, users, "test@example.com");
+    const token = try @import("../../core/record_tokens.zig").newAuthToken(su, std.Io.Timestamp.now(testing.io, .real).toNanoseconds());
+    const headers: []const Event.Pair = &.{.{ .key = "Authorization", .value = token }};
+    const settings = try f.send(a, .{ .path = "/api/settings", .headers = headers });
+    try expect(settings, 200, "from a script");
+    const list = try f.send(a, .{ .path = "/api/collections", .headers = headers });
+    try expect(list, 200, "\"items\"");
+    try testing.expectEqual(1, count(list, "X-Count"));
+    const view = try f.send(a, .{ .path = "/api/collections/demo2/records/0yxhwia2amd8gec", .headers = headers });
+    try testing.expectEqual(200, view.status());
+    try testing.expectEqual(1, count(view, "X-Seen"));
+}
+
+test "request hooks: subscriptions and collectionsData can be replaced and changed" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\onRealtimeSubscribeRequest((e) => {
+        \\    if (e.subscriptions.join() !== "a" || !e.client.id()) throw new Error("subscriptions")
+        \\    e.subscriptions = ["z"]
+        \\    e.next()
+        \\})
+        \\onRecordAuthWithOAuth2Request((e) => e.next())
+        \\onCollectionsImportRequest((e) => {
+        \\    e.collectionsData[0].name = "renamed"
+        \\    e.next()
+        \\})
+    );
+    defer f.deinit();
+    try testing.expectEqual(1, f.hooks.on_record_auth_with_oauth2_request.length());
+    const a = f.t.arena.allocator();
+    const broker = &f.t.app.shared.subscriptions;
+    const client = try @import("../../tools/subscriptions/Client.zig").create(f.t.app.shared.gpa, testing.io);
+    defer client.release();
+    try broker.register(client);
+    defer broker.unregister(client.id());
+    const json_type: []const Event.Pair = &.{.{ .key = "Content-Type", .value = "application/json" }};
+    const subscribed = try f.send(a, .{
+        .method = "POST", .path = "/api/realtime", .headers = json_type,
+        .body = try a.print("{{\"clientId\":\"{s}\",\"subscriptions\":[\"a\"]}}", .{client.id()}),
+    });
+    try testing.expectEqual(204, subscribed.status());
+    try testing.expect(client.hasSubscription("z") and !client.hasSubscription("a"));
+
+    const su = try @import("../../core/record_query.zig").findAuthRecordByEmail(f.t.app, a, try f.t.collection("_superusers"), "test@example.com");
+    const token = try @import("../../core/record_tokens.zig").newAuthToken(su, std.Io.Timestamp.now(testing.io, .real).toNanoseconds());
+    const imported = try f.send(a, .{
+        .method = "PUT", .path = "/api/collections/import",
+        .headers = &.{ .{ .key = "Content-Type", .value = "application/json" }, .{ .key = "Authorization", .value = token } },
+        .body = "{\"collections\":[{\"name\":\"given\",\"type\":\"base\",\"fields\":[]}]}",
+    });
+    try testing.expectEqual(204, imported.status());
+    _ = try f.t.collection("renamed");
 }

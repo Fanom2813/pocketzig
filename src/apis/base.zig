@@ -160,8 +160,8 @@ fn directory(io: std.Io, root: std.Io.Dir, path: Bytes) ?bool {
     return stat.kind == .directory;
 }
 
-fn missing(e: *Event, root: std.Io.Dir, fallback: bool) Event.Error!void {
-    if (fallback) return @import("../tools/router/static.zig").serve(e, root, "index.html");
+fn missing(e: *Event, root: std.Io.Dir, fallback: bool, comptime resolver: ?type) Event.Error!void {
+    if (fallback) return @import("../tools/router/static.zig").serveWith(e, root, "index.html", resolver);
     return e.notFoundError("File not found", .none);
 }
 
@@ -171,27 +171,36 @@ pub fn redirectPath(e: *Event, path: Bytes) Event.Error!void {
 }
 
 pub fn static(e: *Event, root: std.Io.Dir, wildcard: Bytes, fallback: bool) Event.Error!void {
+    return staticWith(e, root, wildcard, fallback, null);
+}
+
+pub fn staticWith(e: *Event, root: std.Io.Dir, wildcard: Bytes, fallback: bool, comptime resolver: ?type) Event.Error!void {
     try e.set("__skipSuccessActivityLogger", .{ .bool = true });
     const io = e.io orelse return error.Internal;
     const path = std.mem.trim(u8, wildcard, "/");
-    if (std.mem.findAny(u8, path, "\x00\\") != null) return missing(e, root, fallback);
+    if (std.mem.findAny(u8, path, "\x00\\") != null) return missing(e, root, fallback, resolver);
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return missing(e, root, fallback);
+        if (std.mem.eql(u8, part, "..")) return missing(e, root, fallback, resolver);
     }
     const name = if (path.len == 0) "." else path;
     const pool = @import("../tools/worker.zig").io(io);
-    var task = pool.concurrent(directory, .{ io, root, name }) catch return error.Internal;
-    const dir = task.await(pool) orelse return missing(e, root, fallback);
+    const dir = if (resolver) |r| blk: {
+        var task = pool.concurrent(r.directory, .{ e.arena, io, root, name }) catch return error.Internal;
+        break :blk task.await(pool) orelse return missing(e, root, fallback, resolver);
+    } else blk: {
+        var task = pool.concurrent(directory, .{ io, root, name }) catch return error.Internal;
+        break :blk task.await(pool) orelse return missing(e, root, fallback, resolver);
+    };
     const slash = std.mem.endsWith(u8, e.path, "/");
     if (dir and !slash) return redirectPath(e, try e.arena.print("{s}/", .{e.path}));
     if (!dir and slash) return redirectPath(e, std.mem.trimEnd(u8, e.path, "/"));
     if (!dir and std.mem.endsWith(u8, e.path, "index.html")) return redirectPath(e, e.path[0 .. e.path.len - "index.html".len]);
-    @import("../tools/router/static.zig").serve(e, root, name) catch |err| {
+    @import("../tools/router/static.zig").serveWith(e, root, name, resolver) catch |err| {
         if (!fallback or err != error.Api or e.written()) return err;
         const failure = e.failure orelse return err;
         if (failure.status != 404) return err;
         e.failure = null;
-        return missing(e, root, true);
+        return missing(e, root, true, resolver);
     };
 }
