@@ -1,0 +1,45 @@
+.{
+    .name = .pocketzig,
+    .version = "0.1.0",
+    .fingerprint = 0x4c0ccae87bf51cd0, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
+        },
+        .zio = .{
+            .url = "git+https://github.com/lalinsky/zio?ref=v0.20.1#c0a6b5877c9bbc71d2d2c0b3374ce7fa61a4ec12",
+            .hash = "zio-0.20.1-xHbVVI0wLwDgE2dXWDCWH0UfCQYEhnBYHs1Td12oAGeR",
+        },
+        .dusty = .{
+            .url = "git+https://github.com/lalinsky/dusty#ac5e6c0ab15fee31f66b81dd3c295c889d5a3466",
+            .hash = "dusty-0.6.0-Qdw7RoODJwBn5ukzPr8vz8WuFiUCiafCZCOLQIkVI4Iy",
+        },
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+            .hash = "N-V-__8AAETTsABEodUZZFAyfdAm9hEyqBXuLw9pRSO0vFh9",
+        },
+        .quickjs = .{
+            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.19.0.tar.gz",
+            .hash = "N-V-__8AABQZSADDSuzJhFsMAviJVqSe7kvl1KVyxa5DtheA",
+        },
+        .yyjson = .{
+            .url = "https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz",
+            .hash = "N-V-__8AABFlbgB11C3wOoHo9lqDatPMvTuIdHI0vwVxDpTe",
+        },
+        .mimalloc = .{
+            .url = "https://github.com/microsoft/mimalloc/archive/refs/tags/v3.7.3.tar.gz",
+            .hash = "N-V-__8AAAcdowBdp3cupLPxnq6tnniSKpeYynERRcVN1I_K",
+        },
+        .wuffs = .{
+            .url = "git+https://github.com/google/wuffs-mirror-release-c?ref=v0.4.0-alpha.13#04a296e3ba98e00bcf0476f23a996e409eddc5c6",
+            .hash = "N-V-__8AAMBfXQC30Ogw7X5AsMn78sQrD6Pdw3z64NRLlOSD",
+        },
+        .stb = .{
+            .url = "git+https://github.com/nothings/stb#21866938dc8288aec83f31bb02e655a0d3847cd7",
+            .hash = "N-V-__8AABpnVQAfc-_Z1Ukln4Ggju_W0TQP6avvfWaPvOBa",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE.md" },
+}

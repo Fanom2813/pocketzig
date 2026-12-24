@@ -1,0 +1,60 @@
+# Builds and tests the program, only when a version tag is pushed: git tag v0.1.0 && git push origin v0.1.0
+# The result can be downloaded from the run for a day, then GitHub deletes it (retention-days).
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false # it would take up to 2 GB on GitHub
+
+      - name: Get PocketBase (tests and Admin UI)
+        run: |
+          git clone --quiet --depth 1 --branch v0.43.3 https://ganigeorgiev.com/git/pocketbase/pocketbase .reference/pocketbase
+          test "$(git -C .reference/pocketbase rev-parse HEAD)" = 4149fda8c52905f09fdfc8e8265aa56c3f057016
+
+      - name: Test
+        run: zig build test --summary all
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Try it and pack it
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ./zig-out/bin/pocketzig serve --http 127.0.0.1:8090 --dir "$RUNNER_TEMP/data" &
+          curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/api/health
+          kill %1
+          mkdir out
+          cp zig-out/bin/pocketzig LICENSE.md out/
+          cp -r licenses out/
+          tar -C out -czf pocketzig.tar.gz .
+          sha256sum pocketzig.tar.gz | tee pocketzig.tar.gz.sha256
+          echo "$TAG $GITHUB_SHA" > version.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pocketzig-linux-x86_64
+          path: |
+            pocketzig.tar.gz
+            pocketzig.tar.gz.sha256
+            version.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

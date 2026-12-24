@@ -1,0 +1,102 @@
+--- a/src/config.zig	2026-12-24 02:31:18
++++ b/src/config.zig	2026-12-24 08:59:06
+@@ -185,8 +185,13 @@
+     /// TLS is per listener: see `Listener.tls`.
+     pub const Tls = struct {
+         /// The listener's certificate chain and private key. Loaded by
+-        /// listen().
+-        certificate: TlsCertificate,
++        /// listen(). Null when `select_certificate` gives every certificate.
++        certificate: ?TlsCertificate = null,
++        /// Picks the certificate of a handshake by what the client asks for,
++        /// such as its server name; when it gives none, `certificate` serves.
++        /// It runs on the connection's task and must not wait. Only modules
++        /// with such a choice, like ztls, use it.
++        select_certificate: ?tls.SelectCertificate = null,
+         /// Ask connecting clients to authenticate with a certificate (mutual
+         /// TLS). Null means client certificates are never requested.
+         client_auth: ?ClientAuth = null,
+--- a/src/server.zig	2026-12-24 02:31:18
++++ b/src/server.zig	2026-12-24 08:59:06
+@@ -403,7 +403,7 @@
+ /// accepted on it.
+ const ListenerTls = struct {
+     config: *const ServerConfig.Tls,
+-    auth: tls.CertKeyPair,
++    auth: ?tls.CertKeyPair = null,
+     client_ca: ?tls.Trust = null,
+ 
+     fn load(config: *const ServerConfig.Tls, allocator: std.mem.Allocator, io: std.Io) !ListenerTls {
+@@ -418,14 +418,17 @@
+             }
+         }
+ 
+-        var t: ListenerTls = .{
+-            .config = config,
+-            .auth = config.certificate.load(allocator, io) catch |err| {
++        var t: ListenerTls = .{ .config = config };
++        if (config.certificate) |certificate| {
++            t.auth = certificate.load(allocator, io) catch |err| {
+                 log.err("Failed to load TLS certificate/key: {}", .{err});
+                 return err;
+-            },
+-        };
+-        errdefer t.auth.deinit(allocator);
++            };
++        } else if (@sizeOf(tls.SelectCertificate) == 0 or config.select_certificate == null) {
++            log.err("tls has neither a certificate nor a way to select one", .{});
++            return error.NoCertificate;
++        }
++        errdefer if (t.auth) |*auth| auth.deinit(allocator);
+ 
+         if (config.client_auth) |client_auth| {
+             t.client_ca = client_auth.ca.load(allocator, io) catch |err| {
+@@ -437,7 +440,7 @@
+     }
+ 
+     fn deinit(t: *ListenerTls, allocator: std.mem.Allocator) void {
+-        t.auth.deinit(allocator);
++        if (t.auth) |*auth| auth.deinit(allocator);
+         if (t.client_ca) |*ca| ca.deinit(allocator);
+     }
+ 
+@@ -445,7 +448,8 @@
+         return .{
+             .allocator = allocator,
+             .io = io,
+-            .auth = &t.auth,
++            .auth = if (t.auth) |*auth| auth else null,
++            .select_certificate = t.config.select_certificate,
+             .client_auth = if (t.client_ca) |*ca| .{ .trust = ca, .mode = t.config.client_auth.?.mode } else null,
+             .alpn_protocols = t.config.alpn_protocols,
+             .min_version = t.config.min_version,
+--- a/src/tls.zig	2026-12-24 02:31:18
++++ b/src/tls.zig	2026-12-24 08:59:06
+@@ -16,6 +16,9 @@
+ pub const Connection = backend.Connection;
+ pub const CertKeyPair = backend.config.CertKeyPair;
+ 
++/// The module's choice of a certificate during the handshake, or void.
++pub const SelectCertificate = if (@hasDecl(backend.config, "SelectCertificate")) backend.config.SelectCertificate else void;
++
+ /// Whether the module has `Connection.writerInPlace`.
+ pub const has_writer_in_place = @hasDecl(Connection, "writerInPlace");
+ 
+@@ -229,7 +232,8 @@
+ pub const ServerOptions = struct {
+     allocator: std.mem.Allocator,
+     io: std.Io,
+-    auth: *CertKeyPair,
++    auth: ?*CertKeyPair,
++    select_certificate: ?SelectCertificate = null,
+     client_auth: ?ClientAuth = null,
+     alpn_protocols: []const []const u8 = &.{},
+     min_version: Version = .tls_1_2,
+@@ -246,6 +250,7 @@
+         .gpa = o.allocator,
+         .io = o.io,
+         .auth = o.auth,
++        .select_certificate = o.select_certificate,
+         .client_auth = if (o.client_auth) |ca| fill(BackendClientAuth, o.io, .{
+             .root_ca = rootCa(BackendClientAuth, ca.trust),
+             .auth_type = switch (ca.mode) {

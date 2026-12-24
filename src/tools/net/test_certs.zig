@@ -1,0 +1,96 @@
+// Certificates made with openssl for the tests of this folder only: a root, another root, and three
+// server certificates signed by the first (for localhost, for another name, and expired).
+pub const root =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBgDCCASegAwIBAgIUPGK4+mBTZg0sP8pW1gZvc9Ne57MwCgYIKoZIzj0EAwIw
+    \\DTELMAkGA1UEAwwCY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjEwMDAxMDEwMDAwMDBa
+    \\MA0xCzAJBgNVBAMMAmNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgsI1IC3k
+    \\B/Ak8tXC96cAegF7qPtxcGx3AGlLxrL1qgW3hm0yJjlev4aPaGzbZe5t2376SBsw
+    \\iL+iLd24VfCqYaNjMGEwHQYDVR0OBBYEFNJLABlpylBJ6Xn5xyqQXmXnZVLKMB8G
+    \\A1UdIwQYMBaAFNJLABlpylBJ6Xn5xyqQXmXnZVLKMA8GA1UdEwEB/wQFMAMBAf8w
+    \\DgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49BAMCA0cAMEQCIEKluwa5nQ6NTFpEEQ9R
+    \\J1cqHDpRTqQr8/7GM0S2JuHJAiBwhOcevUWfkCYY17fKzIiJUk4ETvO250LKWJVs
+    \\4JScOA==
+    \\-----END CERTIFICATE-----
+    \\
+;
+pub const other_root =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBiDCCAS2gAwIBAgIUBTTrjN/b/joyyahY9pq1Zotj45IwCgYIKoZIzj0EAwIw
+    \\EDEOMAwGA1UEAwwFb3RoZXIwIBcNMjAwMTAxMDAwMDAwWhgPMjEwMDAxMDEwMDAw
+    \\MDBaMBAxDjAMBgNVBAMMBW90aGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+    \\o6HC5jGtwXsP+nMdnkWSCcZE3w9ugUmgLVMMN3RDikcaklhKm32BJcqzqkAHGCez
+    \\6oj59nNgtfjPPSXL2wLTSqNjMGEwHQYDVR0OBBYEFP3ck8tSguwcUMkvwmddLz0m
+    \\xWl0MB8GA1UdIwQYMBaAFP3ck8tSguwcUMkvwmddLz0mxWl0MA8GA1UdEwEB/wQF
+    \\MAMBAf8wDgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49BAMCA0kAMEYCIQDkFgBCaQ8U
+    \\0ulKokVsKYGchnutHsIcVIVmLY6wuea4LwIhANpBRQSw91jcL/yfryKK+mSptcpG
+    \\JRbqTpPAA69Xb5Ym
+    \\-----END CERTIFICATE-----
+    \\
+;
+pub const good_cert =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBnzCCAUSgAwIBAgIUR73U3q4j+akE4u6aBL3w4LQXYpEwCgYIKoZIzj0EAwIw
+    \\DTELMAkGA1UEAwwCY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBa
+    \\MA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARxLUnO
+    \\CmgJV3SP9a1AucFsOrYXB7S9tno4edLrzme4MB2USnBcYCzC8sIw8X3Y6jh05fbJ
+    \\f0foSJATd4TNlPqeo34wfDAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCQYD
+    \\VR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAfBgNVHSMEGDAWgBTSSwAZacpQ
+    \\Sel5+ccqkF5l52VSyjAdBgNVHQ4EFgQUH3YsiRYBPWXFyZpYm76iAkByxvwwCgYI
+    \\KoZIzj0EAwIDSQAwRgIhAKwwAnuu12ijWJZ8uhr1cmnOjvljBmReV4qQ6Dglbmjq
+    \\AiEAvI8pFDuxI+KUcOFDmdWtZARTfxLef3xmX4ezbMo8+SY=
+    \\-----END CERTIFICATE-----
+    \\
+;
+pub const good_key =
+    \\-----BEGIN EC PRIVATE KEY-----
+    \\MHcCAQEEIOJ29ZLBWZjEXFqL8Fx63iKE0kObin3o4Ts1Uv//YNS3oAoGCCqGSM49
+    \\AwEHoUQDQgAEcS1JzgpoCVd0j/WtQLnBbDq2Fwe0vbZ6OHnS685nuDAdlEpwXGAs
+    \\wvLCMPF92Oo4dOX2yX9H6EiQE3eEzZT6ng==
+    \\-----END EC PRIVATE KEY-----
+    \\
+;
+pub const wrong_cert =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmjCCAUGgAwIBAgIUR73U3q4j+akE4u6aBL3w4LQXYpIwCgYIKoZIzj0EAwIw
+    \\DTELMAkGA1UEAwwCY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBa
+    \\MA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASb5OtM
+    \\X4Qa+bvb/s+I55qiPJpi7Aj1ycKGIohcRwC2YxPY0c7J1T3CgnxvEgkzKNhxBfTQ
+    \\MxybUPffR8ZZnOIfo3sweTAXBgNVHREEEDAOggxleGFtcGxlLnRlc3QwCQYDVR0T
+    \\BAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAfBgNVHSMEGDAWgBTSSwAZacpQSel5
+    \\+ccqkF5l52VSyjAdBgNVHQ4EFgQUKZwJGVZt6wGZKemlFvPNmWWM9pcwCgYIKoZI
+    \\zj0EAwIDRwAwRAIgOvI3/OTWx3w0dozKRMFnfUtd7LkT3EXVQyGPq9bH9WkCIF1d
+    \\W9j/qpIDcs9QXJnXDj1f04DcFtboXDFdecQpsO0C
+    \\-----END CERTIFICATE-----
+    \\
+;
+pub const wrong_key =
+    \\-----BEGIN EC PRIVATE KEY-----
+    \\MHcCAQEEIHu/xacgKZpuQjXWLmIsVxi/9OdvpEP3TROQNWRME5u6oAoGCCqGSM49
+    \\AwEHoUQDQgAEm+TrTF+EGvm72/7PiOeaojyaYuwI9cnChiKIXEcAtmMT2NHOydU9
+    \\woJ8bxIJMyjYcQX00DMcm1D330fGWZziHw==
+    \\-----END EC PRIVATE KEY-----
+    \\
+;
+pub const old_cert =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBnDCCAUKgAwIBAgIUR73U3q4j+akE4u6aBL3w4LQXYpMwCgYIKoZIzj0EAwIw
+    \\DTELMAkGA1UEAwwCY2EwHhcNMjAwMTAxMDAwMDAwWhcNMjAwMjAxMDAwMDAwWjAP
+    \\MQ0wCwYDVQQDDARsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWblNROyh
+    \\8FxFKbYRU/8xk0y1zcm0RBDEnEWxaZXLsqeyjEehe9OLtlvK86B2qFa1+mHSpHgd
+    \\nYWs5q6VTNGjoKN+MHwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAkGA1Ud
+    \\EwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAU0ksAGWnKUEnp
+    \\efnHKpBeZedlUsowHQYDVR0OBBYEFDO1Q1hEdpXHKCrevTcrfkmGegP4MAoGCCqG
+    \\SM49BAMCA0gAMEUCIBNWCdRW7apgA5UvZBr5XZybjO1Wi5fG1hYVQ89RX0n8AiEA
+    \\kPK8nH8SM0Z6m01xhKjWOlyzJsCH9gFcO+PwTyIebyg=
+    \\-----END CERTIFICATE-----
+    \\
+;
+pub const old_key =
+    \\-----BEGIN EC PRIVATE KEY-----
+    \\MHcCAQEEIM1WpYVkS757Az5ZeWkNVJUPqZVtg2vrVD/ojWup8Z0goAoGCCqGSM49
+    \\AwEHoUQDQgAEWblNROyh8FxFKbYRU/8xk0y1zcm0RBDEnEWxaZXLsqeyjEehe9OL
+    \\tlvK86B2qFa1+mHSpHgdnYWs5q6VTNGjoA==
+    \\-----END EC PRIVATE KEY-----
+    \\
+;

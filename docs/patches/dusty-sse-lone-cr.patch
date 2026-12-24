@@ -1,0 +1,21 @@
+--- a/src/response.zig	2026-12-24 08:04:58
++++ b/src/response.zig	2026-12-24 08:04:58
+@@ -144,10 +144,14 @@
+ 
+     fn sendEvent(w: *std.Io.Writer, data: []const u8, opts: Options) std.Io.Writer.Error!void {
+         try sendFields(w, opts);
+-        var it = std.mem.splitScalar(u8, data, '\n');
+-        while (it.next()) |line| {
+-            const stripped = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
+-            try w.print("data: {s}\n", .{stripped});
++        // A lone CR ends a line too, so it must not reach the wire inside one.
++        var rest = data;
++        while (true) {
++            const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
++            try w.print("data: {s}\n", .{rest[0..end]});
++            if (end == rest.len) break;
++            const crlf = rest[end] == '\r' and end + 1 < rest.len and rest[end + 1] == '\n';
++            rest = rest[end + @as(usize, if (crlf) 2 else 1) ..];
+         }
+         try w.writeAll("\n");
+         // One event, one write: an event held back is an event the peer

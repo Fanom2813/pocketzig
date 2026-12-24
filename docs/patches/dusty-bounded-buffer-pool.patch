@@ -1,0 +1,48 @@
+--- a/src/server/request_buffers.zig	2026-12-24 08:04:58
++++ b/src/server/request_buffers.zig	2026-12-24 08:04:58
+@@ -30,10 +30,14 @@
+     shards: [shard_count]Shard = @splat(.{}),
+ 
+     const shard_count = 16;
++    /// Sets kept for reuse, per shard. Without a limit the pool keeps what
++    /// the busiest moment needed, for the life of the server.
++    const max_free_per_shard = 16;
+ 
+     const Shard = struct {
+         mutex: std.Io.Mutex = .init,
+         free: std.SinglyLinkedList = .{},
++        free_len: usize = 0,
+         // Each shard's lock on its own cache line.
+         _: void align(std.atomic.cache_line) = {},
+     };
+@@ -68,7 +72,9 @@
+         const node = blk: {
+             shard.mutex.lockUncancelable(self.io);
+             defer shard.mutex.unlock(self.io);
+-            break :blk shard.free.popFirst();
++            const n = shard.free.popFirst();
++            if (n != null) shard.free_len -= 1;
++            break :blk n;
+         };
+         const buffers: *RequestBuffers = if (node) |n| @fieldParentPtr("node", n) else try self.create();
+         buffers.shard = index;
+@@ -85,9 +91,16 @@
+     pub fn release(self: *RequestBuffersPool, buffers: *RequestBuffers) void {
+         self.resetArena(buffers);
+         const shard = &self.shards[buffers.shard];
+-        shard.mutex.lockUncancelable(self.io);
+-        defer shard.mutex.unlock(self.io);
+-        shard.free.prepend(&buffers.node);
++        {
++            shard.mutex.lockUncancelable(self.io);
++            defer shard.mutex.unlock(self.io);
++            if (shard.free_len < max_free_per_shard) {
++                shard.free.prepend(&buffers.node);
++                shard.free_len += 1;
++                return;
++            }
++        }
++        self.destroy(buffers);
+     }
+ 
+     fn create(self: *RequestBuffersPool) std.mem.Allocator.Error!*RequestBuffers {
