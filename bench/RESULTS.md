@@ -6,6 +6,24 @@ customers, so their speed changes. opt1 to opt8 are the rounds of improvement, t
 Speed is processor work per request (thousands of instructions, program only), because seconds change too much from run to run.
 Fewer is better. The bytes of every answer were the same before and after (md5).
 
+## 2026-12-24, lab, 5 minutes of mixed traffic for each server, version 88f3b80
+
+`bench/soak`, 256 connections, one after the other: PocketZig 5 minutes, PocketBun 5, PocketBase 5, PocketZig again 2. Same 3 processors,
+data and hooks, request logs off. `quick_check` was ok for all databases.
+
+| | PocketZig | PocketBun, 3 workers | PocketBase | PocketZig again |
+|---|---|---|---|---|
+| requests | 18,083,054 | 9,751,939 | 1,208,769 | 8,528,578 |
+| a second, and in the parts of 30 s | 60,100 (53,100-65,200) | 32,400 (30,200-33,600) | 4,000 (3,400-5,000) | 70,900 (62,400-76,400) |
+| failed / over 10 s | 0 / 0 | 0 / 0 | 0 / 2 | 0 / 0 |
+| processor time for each request | 39 us | 85 us | 400 us | 35 us |
+| 99 % of the answers within | 24 ms in 7 of 10 parts, else 32-50 | 20-28 ms in 9 of 10, else 48 | 2.6-4.6 s | 21-24 ms in 3 of 4, else 78 |
+| the slowest answer | 180 ms | 224 ms | 9.9 s (without the 2) | 300 ms |
+| memory at the start / under load, MB | 16 / 99-103 | 98 / 206-258 | 37 / 97-131 | 16 / 98-101 |
+| new records | 905,599 | 487,581 | 61,736 | 426,806 |
+
+The lab was about 18 % faster in the last run, so the differences between servers are only as exact as that.
+
 ## 2026-12-24, lab, SQLite's memory by its own setting, and what our strcspn gives (959/959 tests)
 
 `SQLITE_CONFIG_MALLOC` in the place of `-Dmalloc=mi_malloc`: nothing got slower (thousands of instructions, two rounds, before / now:
