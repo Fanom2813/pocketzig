@@ -218,7 +218,7 @@ pub fn init(gpa: Allocator, options: Options) Allocator.Error!*Engine {
     engine.context = c.JS_NewContext(engine.runtime) orelse return error.OutOfMemory;
     errdefer c.JS_FreeContext(engine.context);
     c.JS_SetContextOpaque(engine.context, engine);
-    if (!c.pz_add_string_methods(engine.context)) return error.OutOfMemory;
+    if (!c.pz_add_methods(engine.context)) return error.OutOfMemory;
     const symbol: Value = .{ .raw = c.JS_NewPrivateSymbol(engine.context, "zig") };
     if (symbol.isException()) return engine.outOfMemory();
     defer engine.free(symbol);
@@ -822,6 +822,67 @@ fn toJsonAt(engine: *Engine, arena: Allocator, value: Value, depth: u32) anyerro
     return .{ .object = result };
 }
 
+/// Writes `value` as `toJson` and `json.Value.write` would, but without the tree between them. `special` writes the
+/// objects that it knows and says whether it did.
+pub fn writeJson(engine: *Engine, arena: Allocator, writer: *std.Io.Writer, value: Value, comptime special: fn (*Engine, *std.Io.Writer, Value) anyerror!bool) anyerror!void {
+    return engine.writeJsonAt(arena, writer, value, special, 0);
+}
+
+fn writeJsonAt(engine: *Engine, arena: Allocator, writer: *std.Io.Writer, value: Value, comptime special: fn (*Engine, *std.Io.Writer, Value) anyerror!bool, depth: u32) anyerror!void {
+    if (!value.isObject() or value.isDate()) return (try engine.toJsonAt(arena, value, depth)).write(arena, writer);
+    if (depth == max_depth) return error.TooDeep;
+    if (try special(engine, writer, value)) return;
+    const text = try engine.checked(c.pz_json_text(engine.context, value.raw));
+    defer engine.free(text);
+    if (!text.isUndefined()) {
+        var len: usize = 0;
+        const bytes = c.JS_ToCStringLen(engine.context, &len, text.raw) orelse return engine.takeException();
+        defer c.JS_FreeCString(engine.context, bytes);
+        return writer.writeAll(bytes[0..len]);
+    }
+    if (engine.isFunction(value)) return writer.writeAll("null");
+    if (value.isArray()) {
+        const len = try engine.length(value);
+        // A sparse array can claim any length.
+        if (len > 1 << 22) return error.TooLarge;
+        try writer.writeByte('[');
+        for (0..len) |i| {
+            const item = try engine.getIndex(value, @intCast(i)); // i < len, which is a u32
+            defer engine.free(item);
+            if (i > 0) try writer.writeByte(',');
+            try engine.writeJsonAt(arena, writer, item, special, depth + 1);
+        }
+        return writer.writeByte(']');
+    }
+    const to_json = try engine.getAtom(value, try engine.atom("toJSON"));
+    defer engine.free(to_json);
+    if (engine.isFunction(to_json)) {
+        const plain = try engine.call(to_json, value, &.{});
+        defer engine.free(plain);
+        return engine.writeJsonAt(arena, writer, plain, special, depth + 1);
+    }
+    var table: [*c]c.JSPropertyEnum = null;
+    var count: u32 = 0;
+    try engine.check(c.JS_GetOwnPropertyNames(engine.context, &table, &count, value.raw, c.JS_GPN_STRING_MASK | c.JS_GPN_ENUM_ONLY));
+    defer c.JS_FreePropertyEnum(engine.context, table, count);
+    var first = true;
+    try writer.writeByte('{');
+    for (0..count) |i| {
+        const item = try engine.getAtom(value, table[i].atom);
+        defer engine.free(item);
+        if (item.isUndefined() or engine.isFunction(item)) continue;
+        var len: usize = 0;
+        const name = c.JS_AtomToCStringLen(engine.context, &len, table[i].atom) orelse return engine.takeException();
+        defer c.JS_FreeCString(engine.context, name);
+        if (!first) try writer.writeByte(',');
+        first = false;
+        try json.writeString(writer, name[0..len]);
+        try writer.writeByte(':');
+        try engine.writeJsonAt(arena, writer, item, special, depth + 1);
+    }
+    try writer.writeByte('}');
+}
+
 /// The time of a Date, or null for an invalid one.
 pub fn dateTime(engine: *Engine, value: Value) anyerror!?DateTime {
     const ms = try engine.toFloat(value);
@@ -1398,4 +1459,100 @@ test "the faster string methods answer as those of the language" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("", (try engine.toJson(arena.allocator(), result)).string);
+}
+
+test "the faster JSON answers as QuickJS" {
+    const engine = try testEngine(.{});
+    defer engine.deinit();
+    // With a space of "" or a function, QuickJS does the work itself.
+    const result = try engine.eval(
+        \\(() => {
+        \\  const wrong = [];
+        \\  const attempt = (f) => { try { return f() } catch (e) { return "throws " + e } };
+        \\  const written = (name, value) => {
+        \\    const got = attempt(() => JSON.stringify(value)), expected = attempt(() => JSON.stringify(value, null, ""));
+        \\    if (got !== expected) wrong.push(name + ": " + got + " instead of " + expected);
+        \\    return got;
+        \\  };
+        \\  const read = (text) => {
+        \\    const got = attempt(() => JSON.stringify(JSON.parse(text), null, "")), expected = attempt(() => JSON.stringify(JSON.parse(text, (k, v) => v), null, ""));
+        \\    if (got !== expected) wrong.push(text + ": " + got + " instead of " + expected);
+        \\  };
+        \\  const all = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join("");
+        \\  const loop = { a: [1] }; loop.a.push(loop);
+        \\  let deep = []; for (let i = 0; i < 400; i++) deep = [deep, { deep: i }];
+        \\  class Point { constructor() { this.x = 1 } get y() { return 2 } }
+        \\  const holes = [1, , 3]; const long = [1]; long.length = 3; const named = [1]; named.extra = 2;
+        \\  const hidden = Object.defineProperty({ a: 1 }, "b", { value: 2 }); const removed = { a: 1, b: 2, c: 3 }; delete removed.b;
+        \\  const values = { all, wide: ["€", "x\ud800", "é"], rope: "ab".repeat(9000) + 7, numbers: [0, -0, 1.5, -7, 1e21, 1e-7, 123456789012345680000, 5e-324, 2 ** 53, -(2 ** 31), 2 ** 31, NaN, Infinity, 0.1 + 0.2],
+        \\    none: [undefined, null, () => 1, Symbol("s")], members: { u: undefined, f() {}, [Symbol("s")]: 1, "": 2, 'q"\\': 3, "€": 4 }, order: { b: 1, 2: 2, a: 3, 1: 4, "01": 5, 4294967294: 6, 4294967295: 7 },
+        \\    date: new Date(0), point: new Point(), bare: Object.assign(Object.create(null), { a: 1 }), child: Object.create({ a: 1 }), getter: { get a() { return 5 } }, own: { a: { toJSON() { return 9 } } }, boxed: [Object(1), Object("s"), Object(true)],
+        \\    map: new Map([[1, 2]]), bytes: new Uint8Array(3), big: [1n], holes, long, named, hidden, removed, loop, deep, proxy: new Proxy({ a: 1 }, {}), raw: JSON.rawJSON("1e3") };
+        \\  for (const name in values) { written(name, values[name]); written(name + " in a list", [values[name], values[name]]) }
+        \\  for (const text of ["", " ", "1", " [ ] ", "{ }", "[1,]", "[,]", "{,}", '{"a":1,}', '{"a" 1}', "{a:1}", "[1 2]", "[1", '{"a":1', '{"a', '"a', '"\\', '"\\u12', '"\\u12g4"', '"\\x"', '"\t"', "nul", "nulls", "truee", "[true,false,null]", "tru",
+        \\    "01", "-", "-0", "+1", "1.", ".5", "1.5", "1e", "1e5", "1E+2", "-1.25e-3", "0x10", "1e400", "123456789012345678901234567890", "9007199254740993", "0.1", "0.30000000000000004", "2147483648", "-2147483648", "3.0", "1".repeat(80), "0." + "3".repeat(90), "5e-324", "1.7976931348623157e308",
+        \\    '"\\u0041\\u00e9\\u20ac\\ud83d\\ude00\\ud800\\n\\/\\"\\\\\\b\\f\\r\\t"', '"é"', '"€"', '{"a":1,"a":2}', '{"a":1,"b":2,"a":3}', '{"__proto__":{"x":1},"b":2}', '{"2":1,"1":2,"a":3}', '{"a\\"b":1}', '[{"a\\\\b":1},{"a\\b":2}]', '[{"a\\u0062":1},{"ab":2}]',
+        \\    '[{"a":1,"b":2},{"a":3,"b":4},{"a":5},{"a":6,"b":7,"c":8},{"b":1,"a":2},{},{"a":1,"b":2},{"a":1,"b":2,"b":3},{"ab":1,"b":2}]', '[{"é":1},{"é":2}]', '[{"":1},{"":2}]', '{"a":{"a":{"a":1}},"b":[{"a":1},[{"a":2}]]}', "[1]x", "\u00a01", "1\u0000", "[".repeat(5000), "[".repeat(300) + "]".repeat(300)]) read(text);
+        \\  for (const other of [undefined, null, 12, true, {}, ["[1]"], { toString: () => "[2]" }]) read(other);
+        \\  let seed = 7; const random = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+        \\  const names = ["id", "title", "b", "long name with spaces in it, more than 32", "é", "x\"y", "7", "__proto__", "toJson"];
+        \\  const make = (depth) => { const kind = random(depth > 4 ? 5 : 8);
+        \\    if (kind === 0) return null; if (kind === 1) return random(2) === 0; if (kind === 2) return random(100000) - 50000; if (kind === 3) return random(1000000) / (random(999) + 1);
+        \\    if (kind === 4) return all.substring(random(256), random(256)) + (random(20) ? "" : "€");
+        \\    if (kind === 5) return Array.from({ length: random(6) }, () => make(depth + 1));
+        \\    const o = {}; for (let i = random(6); i > 0; i--) Object.defineProperty(o, names[random(kind === 6 ? 3 : 9)], { value: make(depth + 1), writable: true, enumerable: true, configurable: true }); return o };
+        \\  for (let i = 0; i < 3000; i++) { const text = written("random " + i, make(0)); read(text); read(JSON.stringify(make(3), null, 1)); if (text.length > 1) { const at = random(text.length); read(text.slice(0, at) + '"{}[],:0e'[random(9)] + text.slice(at + random(2))) } }
+        \\  const parsed = JSON.parse('[{"a":1},{"a":2}]'); parsed[0].b = 3; delete parsed[1].a; parsed[1].c = 4; parsed.push(5);
+        \\  if (JSON.stringify(parsed, null, "") !== '[{"a":1,"b":3},{"c":4},5]') wrong.push("changed later");
+        \\  Object.prototype.toJSON = function () { return "all" }; written("Object.prototype.toJSON", [{ a: 1 }]); delete Object.prototype.toJSON;
+        \\  Array.prototype.toJSON = function () { return "list" }; written("Array.prototype.toJSON", { a: [1] }); delete Array.prototype.toJSON;
+        \\  if ([JSON.parse.name, JSON.parse.length, JSON.stringify.name, JSON.stringify.length, Object.keys(JSON).length].join() !== "parse,2,stringify,3,0") wrong.push("names");
+        \\  return wrong.slice(0, 10).join("\\n");
+        \\})()
+    , "test.js");
+    defer engine.free(result);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("", (try engine.toJson(arena.allocator(), result)).string);
+}
+
+test "an answer has the same bytes with and without the tree" {
+    const engine = try testEngine(.{});
+    defer engine.deinit();
+    const values = try engine.eval(
+        \\(() => {
+        \\  let seed = 11; const random = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+        \\  const all = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join("") + "€😀\ud800<>&\u2028";
+        \\  class Point { constructor() { this.x = 1 } get y() { return 2 } }
+        \\  const odd = [0, -0, 1.5, -7, 1e20, 1e21, 1e-6, 1e-7, 123456789012345680000, 5e-324, 1.7976931348623157e308, 2 ** 53, 2 ** 53 + 2, -(2 ** 31), 2 ** 31, NaN, Infinity, 0.1 + 0.2, undefined, null, true, "", all, () => 1,
+        \\    new Date(0), new Date(1700000000120), new Date(NaN), new Point(), Object.assign(Object.create(null), { a: 1 }), { get a() { return 5 } }, { toJSON() { return { b: [1, -0] } } }, [1, , 3], { 2: 1, 1: 2, "01": 3, a: 4 },
+        \\    { u: undefined, f() {}, "": 1, 'q"\\': 2, "€": 3 }, new Map([[1, 2]]), Object(1), Object("s"), "ab".repeat(9000) + 7];
+        \\  let deep = []; for (let i = 0; i < 400; i++) deep = [deep];
+        \\  const make = (depth) => { const kind = random(depth > 4 ? 4 : 8);
+        \\    if (kind === 0) return odd[random(random(3) ? 5 : odd.length)]; if (kind === 1) return random(100000) - 50000; if (kind === 2) return random(1000000) / (random(999) + 1);
+        \\    if (kind === 3) return all.substring(random(260), random(260)); if (kind < 6) return Array.from({ length: random(6) }, () => make(depth + 1));
+        \\    const o = {}; for (let i = random(6); i > 0; i--) o[["id", "title", "é", "7", 'x"y'][random(5)]] = make(depth + 1); return o };
+        \\  return [...odd, ...odd.map((x) => ({ x, list: [x] })), deep, ...Array.from({ length: 2000 }, () => make(0))];
+        \\})()
+    , "test.js");
+    defer engine.free(values);
+    const none = struct {
+        fn special(_: *Engine, _: *std.Io.Writer, _: Value) anyerror!bool {
+            return false;
+        }
+    }.special;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..try engine.length(values)) |i| {
+        const value = try engine.getIndex(values, @intCast(i));
+        defer engine.free(value);
+        var expected: std.Io.Writer.Allocating = .init(a);
+        var got: std.Io.Writer.Allocating = .init(a);
+        const failure: ?anyerror = if (engine.toJson(a, value)) |tree| if (tree.write(a, &expected.writer)) null else |err| err else |err| err;
+        if (engine.writeJson(a, &got.writer, value, none)) {
+            try testing.expectEqual(null, failure);
+            try testing.expectEqualStrings(expected.written(), got.written());
+        } else |err| try testing.expectEqual(failure orelse error.OnlyWithoutTree, err);
+    }
 }

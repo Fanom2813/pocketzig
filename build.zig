@@ -172,11 +172,8 @@ const mimalloc_flags = [_][]const u8{"-DMI_DEFAULT_ALLOW_THP=0"};
 const quickjs_flags = c_flags ++ [_][]const u8{ "-D_GNU_SOURCE", "-funsigned-char" };
 
 const sqlite_flags = c_flags ++ [_][]const u8{
-    // Our own: LIKE looks for a letter 32 bytes at a time (src/c/cpu.c), and memory comes from mimalloc as everywhere.
+    // Our own: LIKE looks for a letter 32 bytes at a time (src/c/cpu.c).
     "-Dstrcspn=pz_strcspn",
-    "-Dmalloc=mi_malloc",
-    "-Drealloc=mi_realloc",
-    "-Dfree=mi_free",
     "-DSQLITE_THREADSAFE=2",
     "-DSQLITE_DEFAULT_MEMSTATUS=0",
     "-DSQLITE_OMIT_SHARED_CACHE",

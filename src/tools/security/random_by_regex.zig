@@ -3,21 +3,16 @@
 const std = @import("std");
 const Regexp = @import("../regexp/Regexp.zig");
 const syntax = Regexp.syntax;
+const secureBytes = @import("random.zig").secureBytes;
 const Allocator = std.mem.Allocator;
 pub const Flags = enum { perl, posix };
 pub const Error = syntax.Error || std.Io.RandomSecureError || error{ UnsupportedOperator, NoRunes };
 
-fn below(io: std.Io, bound: usize) std.Io.RandomSecureError!usize {
-    const skip = (0 -% bound) % bound;
-    while (true) {
-        var bytes: [@sizeOf(usize)]u8 = undefined;
-        try io.randomSecure(&bytes);
-        const x: usize = @bitCast(bytes);
-        if (x >= skip) return x % bound;
-    }
-}
 const Generator = struct {
     io: std.Io,
+    /// Random numbers not used yet. One request to the system serves many characters.
+    pool: [16]usize = undefined,
+    left: usize = 0,
     allocator: Allocator,
     out: std.ArrayList(u8) = .empty,
     scratch: Allocator,
@@ -26,8 +21,20 @@ const Generator = struct {
     total: usize = 0,
 
     const Range = struct { first: u32, end: usize };
+    fn below(generator: *Generator, bound: usize) std.Io.RandomSecureError!usize {
+        const skip = (0 -% bound) % bound;
+        while (true) {
+            if (generator.left == 0) {
+                try secureBytes(generator.io, std.mem.asBytes(&generator.pool));
+                generator.left = generator.pool.len;
+            }
+            generator.left -= 1;
+            const x = generator.pool[generator.left];
+            if (x >= skip) return x % bound;
+        }
+    }
     fn alphabet(generator: *Generator) Error!u32 {
-        return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[try below(generator.io, 62)];
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[try generator.below(62)];
     }
     fn range(generator: *Generator, first: u32, last: u32) Error!void {
         generator.total += last - first + 1;
@@ -74,7 +81,7 @@ const Generator = struct {
             const second = generator.ranges.items[1].first;
             if (syntax.fold(first) == second and syntax.fold(second) == first) return first;
         }
-        const ticket = try below(generator.io, generator.total);
+        const ticket = try generator.below(generator.total);
         var previous: usize = 0;
         for (generator.ranges.items) |interval| {
             // Less than the number of runes.
@@ -191,7 +198,7 @@ const Generator = struct {
                         if (!last_single or !single(child)) groups += 1;
                         last_single = single(child);
                     }
-                    var ticket = try below(generator.io, groups);
+                    var ticket = try generator.below(groups);
                     var begin: usize = 0;
                     while (begin < branches.len) {
                         var end = begin + 1;
@@ -214,7 +221,7 @@ const Generator = struct {
                 .repeat => {
                     if (frame.done == 0) {
                         const high = if (current_node.max == syntax.infinity) @max(current_node.min, 6) else current_node.max;
-                        frame.count = if (high == current_node.min) current_node.min else current_node.min + try below(generator.io, high - current_node.min);
+                        frame.count = if (high == current_node.min) current_node.min else current_node.min + try generator.below(high - current_node.min);
                     }
                     if (frame.done < frame.count) {
                         frame.done += 1;
@@ -315,4 +322,16 @@ test "random strings free all they take when memory runs out" {
             gpa.free(try randomStringByRegex(gpa, std.testing.io, "(ab){40}-c{30}", .perl));
         }
     }.run, .{});
+}
+
+test "an id needs one request for random bytes, not one for each character" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var parser = syntax.Parser{ .allocator = allocator, .input_bytes = "[a-z0-9]{15}" };
+    const tree = try parser.parse();
+    var generator = Generator{ .allocator = allocator, .scratch = allocator, .io = std.testing.io };
+    try generator.write(&tree);
+    try std.testing.expectEqual(15, generator.out.items.len);
+    try std.testing.expectEqual(1, generator.left);
 }

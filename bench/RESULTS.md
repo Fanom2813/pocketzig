@@ -6,6 +6,71 @@ customers, so their speed changes. opt1 to opt8 are the rounds of improvement, t
 Speed is processor work per request (thousands of instructions, program only), because seconds change too much from run to run.
 Fewer is better. The bytes of every answer were the same before and after (md5).
 
+## 2026-12-24, lab, SQLite's memory by its own setting, and what our strcspn gives (959/959 tests)
+
+`SQLITE_CONFIG_MALLOC` in the place of `-Dmalloc=mi_malloc`: nothing got slower (thousands of instructions, two rounds, before / now:
+list of 30 452-443 / 427-431, small hook 74-81 / 73-77, saving 299-279 / 296-282). Searches (LIKE) in 1,000 records with and without our
+`strcspn`, thousands of processor cycles for each request, two rounds:
+
+| | with | without |
+|---|---|---|
+| no match, rare letter | 273 / 269 | 330 / 348 |
+| no match, common letters | 886 / 877 | 955 / 956 |
+| one word in the title | 370 / 375 | 392 / 395 |
+
+It stays: 5 to 20 % less for a search.
+
+Memory after 9 s of lists, searches and hooks with 128 connections, five starts of each in turns, MB: before 143 / 139 / 137 / 122 / 121, now
+133 / 139 / 150 / 124 / 147. The runs differ more than the versions do. At the start both have 13.
+
+## 2026-12-24, lab, answers of hooks without a tree between script and text
+
+`e.json` wrote a record as text, read that into a tree and wrote the tree; a record inside an object also became script objects on the
+way. Now it writes the text at once, as Go does with a record. The bytes of all answers were the same before and after (md5).
+Thousands of instructions of the program for each request, and requests a second with 64 connections, 2 s, on the same 3 cores (the third
+round of "before" was disturbed and left out):
+
+| hook answers with | before | now | before, a second | now, a second | PocketBun, a second |
+|---|---|---|---|---|---|
+| 30 records | 1,206 | 648 | 21,300 / 21,400 | 27,800 / 32,500 / 34,000 | 10,700 / 10,900 |
+| 30 records in an object | 2,275 | 654 | 14,300 / 14,700 | 35,400 / 29,300 / 33,900 | 11,500 / 10,000 |
+| 100 plain rows | 1,819 | 1,075 | 21,600 / 19,800 | 32,700 / 32,700 / 32,200 | 22,200 / 20,800 |
+| 100 rows with a date | 1,234 | 1,220 | 21,400 / 26,400 | 28,300 / 23,700 / 27,900 | 17,300 / 16,800 |
+| a small object | 101 | 92 | 162,000 / 167,400 | 155,700 / 148,400 / 134,100 | 24,400 / 25,600 / 20,000 |
+| (no hook) list of 30 | 462 | 467 | 51,800 / 46,700 | 47,500 / 44,900 / 44,900 | 15,000 / 13,800 |
+
+## 2026-12-24, lab, faster saving and faster JSON in hooks (957/957 tests)
+
+Three changes: random bytes for an id are asked for once and directly, not once for each character through another thread (that was 48 % of
+a save); saves that wait at the same time share one commit; JSON of plain data is read and written by our own code in `src/c/engine.c`.
+Requests a second, servers of turns on the same 3 cores, short runs. The lab was shared and its speed changed between the tables, so
+compare only inside a table.
+
+256 connections, 8 s, before and after the change of the ids (saving: three rounds, the others one):
+
+| | before | ids | PocketBun 1.0.1, 3 workers |
+|---|---|---|---|
+| only saving | 9,700-10,100 | 12,500-14,300 | 11,000-12,700 |
+| mixed (5 % saves) | 50,300, p99 45 ms | 56,000, p99 26 ms | 30,700, p99 24 ms |
+| only reading | 55,100 | 54,600 | 34,800 |
+
+256 connections, 6 s, before and after sharing commits (saving: three rounds, mixed two, reading one):
+
+| | ids | ids and shared commits | PocketBun |
+|---|---|---|---|
+| only saving | 14,800 / 13,600 / 11,400 | 21,800 / 23,000 / 21,100 | 11,200 / 5,700 / 10,700 |
+| p99 of saving | 43-68 ms | 40 ms | 81-485 ms |
+| mixed (5 % saves) | 43,000 / 48,900 | 50,600 / 49,400 | 25,000 / 23,000 |
+| only reading | 57,800 | 60,500 | 24,500 |
+
+Hooks, 64 connections, 4 s, three rounds:
+
+| | before | faster JSON | PocketBun |
+|---|---|---|---|
+| JSON of 100 rows | 13,200 / 11,900 / 11,500 | 24,200 / 26,200 / 31,100 | 38,900 / 39,000 / 38,300 |
+| small | 221,600 / 178,100 / 183,400 | 180,100 / 183,400 / 193,100 | 49,900 / 49,300 / 55,800 |
+| loop of 100,000 | 1,880 / 1,810 / 1,770 | 1,770 / 1,850 / 1,870 | 6,100 / 5,780 / 5,720 |
+
 ## 2026-12-24, the same mixed traffic against PocketBase, and reading and saving apart (lab, first published version)
 
 `bench/soak/cmp.sh pb`: PocketBase 0.43.3 (GOMAXPROCS=3) for 5 minutes, then PocketZig for 2. The sampled answers had the same bytes.

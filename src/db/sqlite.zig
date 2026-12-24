@@ -67,6 +67,54 @@ pub const Options = struct {
     statement_limit: u32 = 128,
 };
 
+/// SQLite takes its memory from mimalloc, as everything else does.
+const memory = struct {
+    fn alloc(size: c_int) callconv(.c) ?*anyopaque {
+        return c.mi_malloc(@intCast(size)); // SQLite asks for 1 byte or more
+    }
+    fn realloc(pointer: ?*anyopaque, size: c_int) callconv(.c) ?*anyopaque {
+        return c.mi_realloc(pointer, @intCast(size)); // as in `alloc`
+    }
+    fn usableSize(pointer: ?*anyopaque) callconv(.c) c_int {
+        return std.math.lossyCast(c_int, c.mi_usable_size(pointer));
+    }
+    fn roundUp(size: c_int) callconv(.c) c_int {
+        return (size +| 7) & ~@as(c_int, 7);
+    }
+    fn init(_: ?*anyopaque) callconv(.c) c_int {
+        return c.SQLITE_OK;
+    }
+    fn shutdown(_: ?*anyopaque) callconv(.c) void {}
+
+    const methods: c.sqlite3_mem_methods = .{
+        .xMalloc = alloc,
+        .xFree = c.mi_free,
+        .xRealloc = realloc,
+        .xSize = usableSize,
+        .xRoundup = roundUp,
+        .xInit = init,
+        .xShutdown = shutdown,
+        .pAppData = null,
+    };
+};
+
+const Start = enum(u8) { none, running, done, failed };
+var start: std.atomic.Value(Start) = .init(.none);
+
+/// Once for the program: `sqlite3_config` must come before anything else, and from one thread. OMIT_AUTOINIT leaves
+/// `sqlite3_initialize` to us.
+fn initialize() Error!void {
+    if (start.load(.acquire) == .none and start.cmpxchgStrong(.none, .running, .acquire, .monotonic) == null) {
+        const ok = c.sqlite3_config(c.SQLITE_CONFIG_MALLOC, &memory.methods) == c.SQLITE_OK and c.sqlite3_initialize() == c.SQLITE_OK;
+        start.store(if (ok) .done else .failed, .release);
+    }
+    while (true) switch (start.load(.acquire)) {
+        .none, .running => std.atomic.spinLoopHint(), // another thread is at it, for microseconds
+        .done => return,
+        .failed => return error.Sqlite,
+    };
+}
+
 pub const Connection = struct {
     gpa: Allocator,
     io: Io,
@@ -88,8 +136,7 @@ pub const Connection = struct {
 
     /// Opens with the pragmas of PocketBase. The result is owned by the caller: `close` it.
     pub fn open(gpa: Allocator, io: Io, path: []const u8, options: Options) Error!*Connection {
-        // A no-op after the first call; needed because of OMIT_AUTOINIT.
-        if (c.sqlite3_initialize() != c.SQLITE_OK) return error.Sqlite;
+        try initialize();
 
         const path_z = try gpa.dupeSentinel(u8, path, 0);
         defer gpa.free(path_z);
@@ -206,11 +253,16 @@ pub const Connection = struct {
 
     /// Runs one or several statements to their end. Each statement binds `values` from the first one on.
     pub fn exec(conn: *Connection, sql: []const u8, values: []const Value) Error!void {
-        const statement = conn.prepare(sql) catch |err| switch (err) {
+        return conn.execOne(sql, values) catch |err| switch (err) {
             error.MultipleStatements => return conn.runScript(sql, values),
             error.EmptySql => return,
             else => |e| return e,
         };
+    }
+
+    /// Like `exec`, but refuses several statements.
+    pub fn execOne(conn: *Connection, sql: []const u8, values: []const Value) Error!void {
+        const statement = try conn.prepare(sql);
         defer statement.finish();
         try statement.bindAll(values);
         while (try statement.step()) {}
@@ -662,4 +714,11 @@ test "the pragmas of PocketBase and the defensive mode" {
     // Defensive mode: the schema table can not be written, even when asked to.
     try conn.exec("PRAGMA writable_schema=ON", &.{});
     try testing.expectError(error.Sqlite, conn.exec("DELETE FROM sqlite_schema", &.{}));
+}
+
+test "SQLite takes its memory from mimalloc" {
+    try initialize();
+    const pointer = c.sqlite3_malloc(100) orelse return error.OutOfMemory;
+    defer c.sqlite3_free(pointer);
+    try std.testing.expect(c.mi_is_in_heap_region(pointer));
 }

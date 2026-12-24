@@ -37,7 +37,7 @@ by its licence. Do not change its files here; work around a problem in our own c
 ## Written by us
 No good library exists, or the behaviour of Go is part of the API.
 
-- SQLite layer: statement cache, one read connection per thread, one writer that groups commits, backups, timeouts.
+- SQLite layer: statement cache, one read connection per thread, one writer, and single writes that wait at the same time share a commit, backups, timeouts.
 - Query builder (from `dbx`), filters (from `fexpr`), validation.
 - Regular expressions: a port of Go's `regexp`, because users write patterns in Go syntax and it can not be made to hang.
 - Go templates for mails and `$template`, with the escaping of `html/template`.

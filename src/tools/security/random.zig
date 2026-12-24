@@ -1,6 +1,17 @@
 // Ported from: tools/security/random.go
 const std = @import("std");
+const builtin = @import("builtin");
 pub const default_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Fresh random bytes of the system. A small request never blocks on Linux once the system has started,
+/// so it is made here. `randomSecure` would send it to another thread and wait.
+pub fn secureBytes(io: std.Io, out: []u8) std.Io.RandomSecureError!void {
+    if (builtin.os.tag == .linux and out.len <= 256) {
+        const nonblock = 1; // GRND_NONBLOCK
+        if (std.os.linux.getrandom(out.ptr, out.len, nonblock) == out.len) return;
+    }
+    return io.randomSecure(out);
+}
 
 pub fn randomString(io: std.Io, out: []u8, alphabet: []const u8) !void {
     if (alphabet.len == 0) return error.EmptyAlphabet;
@@ -11,7 +22,7 @@ pub fn randomString(io: std.Io, out: []u8, alphabet: []const u8) !void {
     for (out) |*b| {
         while (true) {
             if (i == pool.len) {
-                try io.randomSecure(std.mem.asBytes(&pool));
+                try secureBytes(io, std.mem.asBytes(&pool));
                 i = 0;
             }
             const n = pool[i];

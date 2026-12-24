@@ -14,5 +14,7 @@ bool pz_global_is(JSContext *ctx, JSAtom name, JSValueConst object);
 // no instructions for it.
 bool pz_sha256(uint32_t *state, const uint8_t *data, size_t blocks);
 // Puts faster toLowerCase, toUpperCase and split in the place of those of QuickJS. False with an exception.
-bool pz_add_string_methods(JSContext *ctx);
+bool pz_add_methods(JSContext *ctx);
+// The JSON of plain data, without running a script. Undefined when `value` is or holds anything else.
+JSValue pz_json_text(JSContext *ctx, JSValueConst value);
 size_t pz_strcspn(const char *text, const char *stop);

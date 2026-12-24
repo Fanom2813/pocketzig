@@ -581,6 +581,13 @@ fn dataOfValue(engine: *Engine, a: Allocator, value: Value) !json.Value {
     return .{ .array = items };
 }
 
+/// As in Go a record writes itself, so its JSON fields stay as they are stored.
+fn writeRecord(engine: *Engine, writer: *std.Io.Writer, value: Value) anyerror!bool {
+    const record = try engine.unwrap(bindings.State.of(engine).classes.record, value) orelse return false;
+    try record.writeJson(writer);
+    return true;
+}
+
 fn statusCode(status: i64) !u10 {
     if (status < 100 or status > 999) return error.InvalidStatusCode;
     return @intCast(status); // below 1000
@@ -656,8 +663,12 @@ const E = struct {
         if (object == .object) try held.e.setAll(object.object);
     }
     fn jsonAnswer(held: *Held, call: *Call, code: i64, value: Value) !void {
-        const a = held.e.arena;
-        try held.e.json(try statusCode(code), try dataOfValue(call.engine, a, value));
+        const e = held.e;
+        const status_code = try statusCode(code);
+        if (try e.picksFields(status_code)) return e.json(status_code, try dataOfValue(call.engine, e.arena, value));
+        var out: std.Io.Writer.Allocating = try .initCapacity(e.arena, 512);
+        try call.engine.writeJson(e.arena, &out.writer, value, writeRecord);
+        try e.blob(status_code, "application/json", out.written());
     }
     fn string(held: *Held, _: *Call, code: i64, content: Bytes) !void {
         try held.e.string(try statusCode(code), try held.e.arena.dupe(u8, content));

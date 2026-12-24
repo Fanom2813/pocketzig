@@ -294,6 +294,10 @@ test "$apis.recordAuthResponse, enrichRecord, enrichRecords, hasSuperuserAuth an
     try expect(login, 200, "\"meta\":{\"a\":1}");
     try expect(try f.send(a, .{ .path = "/one" }), 200, "\"collectionName\":\"users\"");
     try expect(try f.send(a, .{ .path = "/many" }), 200, "\"items\":[{");
+    // A record is the same alone, in a list, inside an object and when it was picked from.
+    const one = (try f.send(a, .{ .path = "/one" })).output;
+    try expect(try f.send(a, .{ .path = "/many" }), 200, try a.print("{{\"items\":[{s}]}}", .{one}));
+    try expect(try f.send(a, .{ .path = "/one", .query = "fields=*" }), 200, one);
     try expect(try f.send(a, .{ .path = "/as" }), 200, "\",false]");
 }
 

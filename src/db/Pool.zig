@@ -228,7 +228,7 @@ fn waitDeadline(pool: *Pool) Io.Timeout {
 
 /// The writer, in the order of the calls. Give it back with `releaseWriter`.
 pub fn acquireWriter(pool: *Pool) WaitError!*Connection {
-    try pool.queue.lock(pool.io, pool.waitDeadline());
+    _ = try pool.queue.lock(pool.io, pool.waitDeadline(), null);
     return pool.writer;
 }
 
@@ -241,16 +241,103 @@ pub fn releaseWriter(pool: *Pool, connection: *Connection) void {
 
 pub const WriteResult = struct { changes: i64, last_insert_row_id: i64 };
 
-/// One write on its own, retried while the database is locked. All single writes go through
-/// here, so that they can later share a commit. `diagnostic` gets SQLite's message on failure.
+/// A single write, which another caller may run for the one that waits.
+const Job = struct {
+    sql: []const u8,
+    values: []const Value,
+    diagnostic: ?*Diagnostic,
+    result: Error!WriteResult = undefined,
+
+    /// Only statements that can not begin or end a transaction. Several in one text are refused later.
+    fn shareable(job: Job) bool {
+        const sql = std.mem.trimStart(u8, job.sql, " \t\r\n");
+        for ([_][]const u8{ "INSERT ", "UPDATE ", "DELETE " }) |word| {
+            if (std.ascii.startsWithIgnoreCase(sql, word)) return true;
+        }
+        return false;
+    }
+
+    fn finish(job: *Job, conn: *Connection, outcome: Error!void) void {
+        if (outcome) |_| {
+            job.result = .{ .changes = conn.changes(), .last_insert_row_id = conn.lastInsertRowId() };
+        } else |err| {
+            if (job.diagnostic) |d| d.* = conn.last_error;
+            job.result = err;
+        }
+    }
+};
+
+/// The most writes in one commit.
+const max_shared = 64;
+
+/// One write, retried while the database is locked. Writes that wait at the same time share a commit:
+/// the first one runs them all. It returns after the commit, and one that fails does not touch the others.
+/// `diagnostic` gets SQLite's message on failure.
 pub fn write(pool: *Pool, sql: []const u8, values: []const Value, diagnostic: ?*Diagnostic) Error!WriteResult {
-    const connection = try pool.acquireWriter();
-    defer pool.releaseWriter(connection);
-    pool.execRetrying(connection, sql, values) catch |err| {
-        if (diagnostic) |d| d.* = connection.last_error;
-        return err;
+    var job: Job = .{ .sql = sql, .values = values, .diagnostic = diagnostic };
+    const share = job.shareable();
+    if (!try pool.queue.lock(pool.io, pool.waitDeadline(), if (share) &job else null)) return job.result;
+    defer pool.releaseWriter(pool.writer);
+
+    var buffer: [max_shared]*Queue.Waiter = undefined;
+    var others: []*Queue.Waiter = buffer[0..0];
+    if (share) {
+        // Requests that are ready to run get to the queue first. Returns at once when there are none.
+        try pool.io.sleep(.zero, .awake);
+        others = pool.queue.takeJobs(pool.io, buffer[0 .. max_shared - 1]);
+    }
+    if (others.len == 0) {
+        pool.writeAlone(&job);
+        return job.result;
+    }
+
+    // The others must not fail because this caller is canceled.
+    const protection = pool.io.swapCancelProtection(.blocked);
+    defer _ = pool.io.swapCancelProtection(protection);
+    if (!pool.writeTogether(&job, others)) {
+        pool.writeAlone(&job);
+        for (others) |waiter| pool.writeAlone(waiter.job.?);
+    }
+    // A waiter is gone as soon as it is told.
+    for (others) |waiter| waiter.turn.set(pool.io);
+    return job.result;
+}
+
+fn writeAlone(pool: *Pool, job: *Job) void {
+    job.finish(pool.writer, pool.execRetrying(pool.writer, job.sql, job.values));
+}
+
+/// False when nothing was saved and each has to run alone.
+fn writeTogether(pool: *Pool, first: *Job, others: []const *Queue.Waiter) bool {
+    const conn = pool.writer;
+    pool.execRetrying(conn, "BEGIN IMMEDIATE", &.{}) catch |err| {
+        first.finish(conn, err);
+        for (others) |waiter| waiter.job.?.finish(conn, err);
+        return true;
     };
-    return .{ .changes = connection.changes(), .last_insert_row_id = connection.lastInsertRowId() };
+    for (0..others.len + 1) |i| {
+        const job = if (i == 0) first else others[i - 1].job.?;
+        const outcome = conn.execOne(job.sql, job.values);
+        // A failed statement undoes only itself, except for the errors where SQLite ends the transaction.
+        if (!conn.inTransaction()) return false;
+        if (outcome) |_| {} else |err| if (err == error.MultipleStatements) return pool.undoShared(first, others);
+        job.finish(conn, outcome);
+    }
+    pool.execRetrying(conn, "COMMIT", &.{}) catch return pool.undoShared(first, others);
+    return true;
+}
+
+fn undoShared(pool: *Pool, first: *Job, others: []const *Queue.Waiter) bool {
+    const conn = pool.writer;
+    if (!conn.inTransaction()) return false;
+    conn.exec("ROLLBACK", &.{}) catch |err| {
+        // Still in the transaction: another write now would report a success that is never committed.
+        if (!conn.inTransaction()) return false;
+        first.finish(conn, err);
+        for (others) |waiter| waiter.job.?.finish(conn, err);
+        return true;
+    };
+    return false;
 }
 
 fn execRetrying(pool: *Pool, connection: *Connection, sql: []const u8, values: []const Value) Error!void {
@@ -406,22 +493,34 @@ const Queue = struct {
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
         turn: Io.Event = .unset,
+        /// What to do for it, when whoever has the lock may do that.
+        job: ?*Job = null,
+        /// Its job is done by another: `turn` then means finished, not locked.
+        taken: bool = false,
     };
 
-    fn lock(queue: *Queue, io: Io, timeout: Io.Timeout) WaitError!void {
+    /// False when another caller did `job`, and the lock is not held.
+    fn lock(queue: *Queue, io: Io, timeout: Io.Timeout, job: ?*Job) WaitError!bool {
         queue.mutex.lockUncancelable(io);
         if (!queue.locked) {
             queue.locked = true;
             queue.mutex.unlock(io);
-            return;
+            return true;
         }
-        var waiter: Waiter = .{};
+        var waiter: Waiter = .{ .job = job };
         queue.waiters.append(&waiter.node);
         queue.count += 1;
         queue.mutex.unlock(io);
 
         waiter.turn.waitTimeout(io, timeout) catch |err| {
             queue.mutex.lockUncancelable(io);
+            if (waiter.taken) {
+                queue.mutex.unlock(io);
+                // Too late to stop: the other one still uses this frame, and the result is real.
+                waiter.turn.waitUncancelable(io);
+                if (err == error.Canceled) io.recancel();
+                return false;
+            }
             const granted = waiter.turn.isSet();
             if (!granted) {
                 queue.waiters.remove(&waiter.node);
@@ -432,6 +531,24 @@ const Queue = struct {
             if (granted) queue.unlock(io);
             return err;
         };
+        return !waiter.taken;
+    }
+
+    /// Takes the jobs at the head of the queue, in their order. Each needs its `turn` set when done.
+    fn takeJobs(queue: *Queue, io: Io, buffer: []*Waiter) []*Waiter {
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        var n: usize = 0;
+        while (n < buffer.len) : (n += 1) {
+            const node = queue.waiters.first orelse break;
+            const waiter: *Waiter = @alignCast(@fieldParentPtr("node", node));
+            if (waiter.job == null) break;
+            queue.waiters.remove(node);
+            queue.count -= 1;
+            waiter.taken = true;
+            buffer[n] = waiter;
+        }
+        return buffer[0..n];
     }
 
     fn unlock(queue: *Queue, io: Io) void {
@@ -932,4 +1049,77 @@ test "a busy database" {
     try committed;
     try testing.expect(done.load(.acquire));
     try testing.expectEqual(2, try readCount(other, "SELECT count(*) FROM t"));
+}
+
+/// Runs `statements` as writes that wait together behind a held writer.
+fn writeWaiting(t: *TestPool, statements: []const []const u8, results: []Error!WriteResult) !void {
+    const Writer = struct {
+        fn run(pool: *Pool, sql: []const u8, result: *Error!WriteResult) void {
+            result.* = pool.write(sql, &.{}, null);
+        }
+    };
+    const held = try t.pool.acquireWriter();
+    var group: Io.Group = .init;
+    for (statements, results, 1..) |sql, *result, waiting| {
+        group.concurrent(testing.io, Writer.run, .{ t.pool, sql, result }) catch |err| {
+            t.pool.releaseWriter(held);
+            group.cancel(testing.io);
+            return err;
+        };
+        // One after another, so that the order is known.
+        while (t.pool.queue.len(testing.io) < waiting) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    t.pool.releaseWriter(held);
+    try group.await(testing.io);
+}
+
+test "waiting writes share a commit and fail alone" {
+    var t: TestPool = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    _ = try t.pool.write("CREATE TABLE t (id INTEGER PRIMARY KEY, x UNIQUE)", &.{}, null);
+    const c = @import("c");
+    const Commits = struct {
+        fn countOne(context: ?*anyopaque) callconv(.c) c_int {
+            const n: *u32 = @ptrCast(@alignCast(context.?));
+            n.* += 1;
+            return 0;
+        }
+    };
+    var commits: u32 = 0;
+    _ = c.sqlite3_commit_hook(t.pool.writer.db, Commits.countOne, &commits);
+    defer _ = c.sqlite3_commit_hook(t.pool.writer.db, null, null);
+    var results: [4]Error!WriteResult = undefined;
+    try writeWaiting(&t, &.{
+        "INSERT INTO t (x) VALUES (1)",
+        "INSERT INTO t (x) VALUES (1)",
+        "INSERT INTO t (x) VALUES (2), (3)",
+        "UPDATE t SET x = 4 WHERE x = 2",
+    }, &results);
+    try testing.expectEqual(1, commits);
+    try testing.expectEqual(1, (try results[0]).last_insert_row_id);
+    try testing.expectError(error.Constraint, results[1]);
+    try testing.expectEqual(2, (try results[2]).changes);
+    try testing.expectEqual(1, (try results[3]).changes);
+    try testing.expectEqual(3, try count(t.pool.writer, "SELECT count(*) FROM t"));
+}
+
+test "a write that ends the shared transaction or fails its commit takes no other with it" {
+    var t: TestPool = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    _ = try t.pool.write("CREATE TABLE t (x UNIQUE); CREATE TABLE child (t REFERENCES t (x) DEFERRABLE INITIALLY DEFERRED); INSERT INTO t VALUES (1)", &.{}, null);
+    var results: [3]Error!WriteResult = undefined;
+    try writeWaiting(&t, &.{ "INSERT INTO t VALUES (2)", "INSERT OR ROLLBACK INTO t VALUES (1)", "INSERT INTO t VALUES (3)" }, &results);
+    _ = try results[0];
+    try testing.expectError(error.Constraint, results[1]);
+    _ = try results[2];
+
+    try writeWaiting(&t, &.{ "INSERT INTO t VALUES (4)", "INSERT INTO child VALUES (99)", "INSERT INTO t VALUES (5); INSERT INTO t VALUES (6)" }, &results);
+    _ = try results[0];
+    try testing.expectError(error.Constraint, results[1]);
+    _ = try results[2];
+    try testing.expectEqual(6, try count(t.pool.writer, "SELECT count(*) FROM t"));
+    try testing.expectEqual(0, try count(t.pool.writer, "SELECT count(*) FROM child"));
+    try testing.expect(!t.pool.writer.inTransaction());
 }

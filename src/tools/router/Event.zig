@@ -378,12 +378,16 @@ pub fn xml(e: *Self, code: u10, text: S) Error!void {
 pub fn xmlEncoded(e: *Self, code: u10, encoded: S) Error!void {
     try e.blob(code, "application/xml; charset=utf-8", try m.concat(e.arena, u8, &.{ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", encoded }));
 }
+/// Whether `json` cuts an answer with this status down to the `fields` of the query.
+pub fn picksFields(e: *Self, code: u10) Error!bool {
+    return code >= 200 and code < 300 and e.query_string.len != 0 and (try e.queryFirst("fields")).len != 0;
+}
 /// JSON, cut down to the `fields` of the query when it is a success.
 pub fn json(e: *Self, code: u10, value: Value) Error!void {
     var v = value;
-    if (code >= 200 and code < 300 and e.query_string.len != 0) {
+    if (try e.picksFields(code)) {
         const fields = try e.queryFirst("fields");
-        if (fields.len != 0) v = picker.pickWith(e.arena, v, fields, e.search_result, e.modifiers) catch |err| switch (err) {
+        v = picker.pickWith(e.arena, v, fields, e.search_result, e.modifiers) catch |err| switch (err) {
             error.InvalidModifierData => value,
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadRequest,

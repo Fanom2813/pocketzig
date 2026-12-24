@@ -20,16 +20,26 @@ The same mixed traffic for each server: 45 % lists, 25 % single records, 10 % se
 | Memory at the start | 37 MB | 102 MB | **15 - 28 MB** |
 | Memory under load | 97 - 123 MB | 222 - 264 MB | 81 - 127 MB |
 
-Reading and saving apart, requests a second (two runs of 10 seconds):
+That table is of the first published version, and has not been repeated since. Reading apart, with that version (two runs of 10 seconds):
+PocketBase 7,000 - 7,400 requests a second, PocketBun 40,900 - 42,700, PocketZig **61,900 - 67,900**.
 
-| | PocketBase | PocketBun | PocketZig |
-|---|---:|---:|---:|
-| Only reading | 7,000 - 7,400 | 40,900 - 42,700 | **61,900 - 67,900** |
-| Only new records | 4,100 - 4,900 | **15,200 - 16,900** | 12,500 - 12,800 |
+PocketBase does much better when reading and saving are not mixed: in the mix it used only half of its processors. 256 connections that
+never pause are far more than most sites have; fewer were not measured.
 
-So PocketBun is faster at saving. PocketBase does much better when reading and saving are not mixed: in the mix it used only half of its
-processors. 256 connections that never pause are far more than most sites have;
-fewer were not measured.
+Saving and hooks were made faster after that. Requests a second in short runs of 2 to 6 seconds, the middle of three rounds (two for
+PocketBun in the rows with *):
+
+| | PocketBun | PocketZig |
+|---|---:|---:|
+| Only new records | 10,700 | **21,800** |
+| A hook that answers with a small object | 49,900 | **183,400** |
+| A hook that answers with 30 records * | 10,800 | **32,500** |
+| A hook that answers with 100 plain rows * | 21,500 | **32,700** |
+| A hook that writes and reads JSON of 100 rows | **38,900** | 26,200 |
+| A hook that calculates (a loop of 100,000 steps) | **5,780** | 1,850 |
+
+New records that wait at the same moment share one write to the disk. In the first version PocketBun was faster at saving
+(15,200 - 16,900 against 12,500 - 12,800, and 4,100 - 4,900 for PocketBase, which was not in these short runs).
 
 How much work one request is, in thousands of processor instructions (less is better). An earlier build, on another machine:
 
@@ -41,17 +51,18 @@ How much work one request is, in thousands of processor instructions (less is be
 
 **Read these with care**
 - They come from one author, small shared cloud machines and few runs. Your traffic will give other numbers.
-- The slowest 1 % of the answers takes about twice as long as in PocketBun. When only reading they are close, so it has to do with saving.
+- The speed of the machine changes during a day, so compare only inside a table, and in the table of saving and hooks only inside a row.
+- In the 5 minute test the slowest 1 % of the answers took about twice as long as in PocketBun. That was before saving became faster.
 - PocketBase and PocketBun ran for 5 minutes, PocketZig for 5 and twice for 2. Request logs were off for all. With them on, a 5 second trial of PocketZig gave 31,000 a second.
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs) runs the scripts. It does not turn them into machine code as Bun does, so hooks
-  with heavy calculations may well be slower than in PocketBun. That is not measured yet.
+  with heavy calculations are about three times slower than in PocketBun.
 
 All numbers, also the bad ones, and how each round of work changed them: [bench/RESULTS.md](bench/RESULTS.md).
 To repeat the test: [bench/soak](bench/soak).
 
 ## What works
 
-953 tests pass, most of them ported from PocketBase. 2,342 requests were also sent to both servers and the answers compared; after an
+959 tests pass, most of them ported from PocketBase. 2,342 requests were also sent to both servers and the answers compared; after an
 early build, four small differences were left to look at.
 
 Records, collections, rules, filters, relations, logins (password, OTP, MFA, OAuth2), files and thumbnails, S3, realtime, batch, mails,
